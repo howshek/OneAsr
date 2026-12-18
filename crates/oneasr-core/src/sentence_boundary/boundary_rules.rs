@@ -443,6 +443,10 @@ const JA_LINE_START_PARTICLES: &[&str] = &[
     "ね",
     "さ",
     "わ",
+    "ぞ",
+    "ぜ",
+    "ろ",
+    "ろう",
     "か",
     "よね",
     "かな",
@@ -870,7 +874,7 @@ pub(super) fn is_japanese_clause_ending_with_peek(left: &str, right: &str, right
         return false;
     }
     if strip_token(left) == "か" {
-        return true;
+        return !is_ja_ka_stem_continuation(right);
     }
     let l = strip_ja_end_particles(strip_token(left));
     if l.is_empty() {
@@ -894,7 +898,7 @@ pub(super) fn is_japanese_clause_ending_with_peek(left: &str, right: &str, right
     if COPULA.iter().any(|s| l == *s || l.ends_with(s)) {
         return true;
     }
-    is_da_copula(l)
+    is_da_copula(l) && !is_ja_da_stem_continuation(right)
 }
 
 fn is_da_copula(token: &str) -> bool {
@@ -908,6 +912,79 @@ fn is_da_copula(token: &str) -> bool {
     }
 
     token.ends_with('だ') && token.chars().count() >= 2
+}
+
+fn is_ja_ka_stem_continuation(right: &str) -> bool {
+    let r = strip_token(right);
+    if r.is_empty() {
+        return false;
+    }
+    const NEW_CLAUSE_STARTS: &[&str] = &[
+        "はい",
+        "ええ",
+        "えっと",
+        "じゃあ",
+        "でも",
+        "また",
+        "あと",
+        "まず",
+        "みんな",
+        "もっと",
+        "そう",
+        "それ",
+        "その",
+        "これ",
+        "この",
+        "あれ",
+        "あの",
+        "なん",
+        "なに",
+        "なっ",
+        "なぜ",
+        "なら",
+        "もう",
+        "まだ",
+        "いや",
+        "うん",
+        "うーん",
+        "ああ",
+        "あっ",
+        "おお",
+        "ほら",
+        "ねえ",
+        "ちょっと",
+        "たぶん",
+        "やっぱり",
+        "やはり",
+        "ほんと",
+    ];
+    if NEW_CLAUSE_STARTS.contains(&r) {
+        return false;
+    }
+    if !r.chars().all(|c| is_hiragana(c) || c == 'ー' || c == 'ｰ') {
+        return false;
+    }
+    let Some(first) = r.chars().next() else {
+        return false;
+    };
+    "するれなんしせったてずぬらきくけば".contains(first)
+}
+
+fn is_ja_da_stem_continuation(right: &str) -> bool {
+    let r = strip_token(right);
+    if r.is_empty() {
+        return false;
+    }
+    r == "い"
+        || r.starts_with("いぶ")
+        || r.starts_with("らけ")
+        || r.starts_with('け')
+        || r.starts_with('っ')
+        || r.starts_with('ろ')
+        || r.starts_with('ぞ')
+        || r.starts_with('ぜ')
+        || r.starts_with("もん")
+        || r.starts_with("もの")
 }
 
 pub(super) fn is_case_particle_before_predicate(left: &str, right: &str) -> bool {
@@ -1332,6 +1409,23 @@ mod tests {
         assert!(!is_japanese_clause_ending("して", "いる"));
         assert!(!is_japanese_clause_ending("見て", "ほしい"));
         assert!(!is_japanese_clause_ending("して", "ください"));
+    }
+
+    #[test]
+    fn split_ka_and_da_subwords_do_not_force_clause_end() {
+        assert!(!is_japanese_clause_ending("か", "す"));
+        assert!(!is_japanese_clause_ending("か", "るか"));
+        assert!(!is_japanese_clause_ending("か", "ないから"));
+        assert!(!is_japanese_clause_ending("か", "んないんだよ"));
+        assert!(!is_japanese_clause_ending("か", "してくれないじゃん"));
+        assert!(is_japanese_clause_ending("か", "そう"));
+        assert!(is_japanese_clause_ending("か", "うん"));
+        assert!(!is_japanese_clause_ending("ありがとうだ", "いぶ"));
+        assert!(!is_japanese_clause_ending("ことだ", "らけなんだ"));
+        assert!(!is_japanese_clause_ending("ダメだ", "ぞ"));
+        assert!(!is_japanese_clause_ending("じゃないだ", "ろ"));
+        assert!(is_line_start_bound_particle("ぞ"));
+        assert!(is_line_start_bound_particle("ろ"));
     }
 
     #[test]

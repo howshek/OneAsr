@@ -650,13 +650,17 @@ impl Settings {
 
     /// 某个 ASR 卡实际用的分段时长（秒）。
     ///
-    /// 模型自带值优先：有些模型自己就能吃下很长的音频（Cohere Transcribe 2.0
-    /// 内部按能量自己再切，外层分段可以放长到 180 秒），把它记在注册表里，
-    /// 「这个模型该用多长的段」就只有一个出处。没有自带值的模型沿用用户
-    /// 设的全局分段时长。
+    /// 走模型自带时间戳时模型自带值优先：有些模型自己就能吃下很长的音频
+    /// （Cohere Transcribe 2.0 内部按能量自己再切，外层分段可以放长到 180 秒）。
+    /// 切到外挂对齐器时沿用用户设的全局分段时长，避免 180 秒超长段导致
+    /// 外挂对齐器变慢或漂移。没有自带值的模型同样沿用全局值。
     pub fn chunk_target_seconds_of(&self, id: ModelId) -> u32 {
-        id.chunk_target_sec()
-            .unwrap_or_else(|| self.chunk_target_seconds_clamped())
+        match self.asr_timing_of(id) {
+            AsrTiming::Builtin => id
+                .chunk_target_sec()
+                .unwrap_or_else(|| self.chunk_target_seconds_clamped()),
+            AsrTiming::Aligner(_) => self.chunk_target_seconds_clamped(),
+        }
     }
 
     pub fn asr_batch_clamped(&self) -> usize {
@@ -1864,6 +1868,24 @@ mod tests {
             s.chunk_target_seconds_of(ModelId::CohereTranscribeNano),
             180,
             "模型自带的分段时长不被全局值盖掉"
+        );
+    }
+
+    #[test]
+    fn external_aligner_overrides_model_builtin_chunk_target() {
+        let mut s = Settings {
+            chunk_target_seconds: 30,
+            ..Settings::default()
+        };
+        assert_eq!(s.chunk_target_seconds_of(ModelId::CohereTranscribe2B), 180);
+        s.set_asr_timing(
+            ModelId::CohereTranscribe2B,
+            AsrTiming::Aligner(ModelId::QwenAlignUltra),
+        );
+        assert_eq!(
+            s.chunk_target_seconds_of(ModelId::CohereTranscribe2B),
+            30,
+            "切到外挂对齐器后必须沿用全局分段时长，不能继续用 180 秒大块"
         );
     }
 
