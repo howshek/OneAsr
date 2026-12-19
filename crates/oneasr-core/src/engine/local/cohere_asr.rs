@@ -201,8 +201,14 @@ mod tests {
 
     #[test]
     fn a_known_language_is_passed_through() {
-        assert_eq!(options_for(req("zh"), false, true).language, Some(Language::Zh));
-        assert_eq!(options_for(req("ja"), false, true).language, Some(Language::Ja));
+        assert_eq!(
+            options_for(req("zh"), false, true).language,
+            Some(Language::Zh)
+        );
+        assert_eq!(
+            options_for(req("ja"), false, true).language,
+            Some(Language::Ja)
+        );
     }
 
     #[test]
@@ -213,14 +219,26 @@ mod tests {
 
     #[test]
     fn clean_mode_is_a_per_call_option() {
-        assert_eq!(options_for(req("zh"), true, true).mode, TranscriptMode::Clean);
-        assert_eq!(options_for(req("zh"), false, true).mode, TranscriptMode::Verbatim);
+        assert_eq!(
+            options_for(req("zh"), true, true).mode,
+            TranscriptMode::Clean
+        );
+        assert_eq!(
+            options_for(req("zh"), false, true).mode,
+            TranscriptMode::Verbatim
+        );
     }
 
     #[test]
     fn word_timestamps_follow_native_timestamps_flag() {
-        assert_eq!(options_for(req("zh"), false, true).timestamps, TimestampMode::Word);
-        assert_eq!(options_for(req("zh"), false, false).timestamps, TimestampMode::None);
+        assert_eq!(
+            options_for(req("zh"), false, true).timestamps,
+            TimestampMode::Word
+        );
+        assert_eq!(
+            options_for(req("zh"), false, false).timestamps,
+            TimestampMode::None
+        );
     }
 
     #[test]

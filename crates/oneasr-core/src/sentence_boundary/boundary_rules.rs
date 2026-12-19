@@ -1109,6 +1109,26 @@ fn scan_un_repeat_run(chars: &[char], start: usize) -> Option<usize> {
     (units >= 3).then_some(pos)
 }
 
+fn is_ja_a_vowel(c: char) -> bool {
+    matches!(c, 'あ' | 'ぁ' | 'ア' | 'ァ')
+}
+
+fn is_ja_u_n_vowel(c: char) -> bool {
+    matches!(c, 'う' | 'ぅ' | 'ウ' | 'ゥ' | 'ん' | 'ン')
+}
+
+fn is_ja_stretch_or_sokuon(c: char) -> bool {
+    matches!(c, 'ー' | 'っ' | 'ッ')
+}
+
+fn is_ja_a_or_stretch(c: char) -> bool {
+    is_ja_a_vowel(c) || is_ja_stretch_or_sokuon(c)
+}
+
+fn is_ja_un_or_stretch(c: char) -> bool {
+    is_ja_u_n_vowel(c) || is_ja_stretch_or_sokuon(c)
+}
+
 pub(crate) fn is_ja_pure_filler(text: &str) -> bool {
     let core: String = text
         .chars()
@@ -1124,14 +1144,12 @@ pub(crate) fn is_ja_pure_filler(text: &str) -> bool {
         return false;
     }
     let chars: Vec<char> = core.chars().collect();
-    if chars.iter().all(|c| matches!(c, 'あ' | 'ぁ' | 'ア' | 'ァ' | 'ー' | 'っ' | 'ッ'))
-        && chars.iter().any(|c| matches!(c, 'あ' | 'ぁ' | 'ア' | 'ァ'))
-    {
+    let all_a = chars.iter().copied().all(is_ja_a_or_stretch);
+    if all_a && chars.iter().copied().any(is_ja_a_vowel) {
         return true;
     }
-    if chars.iter().all(|c| matches!(c, 'う' | 'ぅ' | 'ウ' | 'ゥ' | 'ん' | 'ン' | 'ー' | 'っ' | 'ッ'))
-        && chars.iter().any(|c| matches!(c, 'う' | 'ぅ' | 'ウ' | 'ゥ' | 'ん' | 'ン'))
-    {
+    let all_un = chars.iter().copied().all(is_ja_un_or_stretch);
+    if all_un && chars.iter().copied().any(is_ja_u_n_vowel) {
         return true;
     }
     if chars.len() >= 2

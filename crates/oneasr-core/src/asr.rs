@@ -2367,8 +2367,8 @@ impl<'a> Pipeline<'a> {
             vad_refine,
             words.clone(),
         );
-        let min_cue_duration_ms = (self.settings.tuning.min_cue_duration_ms > 0)
-            .then_some(self.settings.tuning.min_cue_duration_ms);
+        let min_ms = self.settings.tuning.min_cue_duration_ms;
+        let min_cue_duration_ms = (min_ms > 0).then_some(min_ms);
         let rendered = timeline::render_with_tuning(
             &measured,
             &RenderOptions {

@@ -67,10 +67,11 @@ impl LocalEngineProvider {
             settings.transcript_aligner_dir(),
         );
         let selected_asr = settings.selected_asr_id();
+        let has_clean = settings.clean_mode_of(selected_asr);
         Ok(Self {
             asr_model_dir: settings.asr_model_dir.clone(),
             asr: selected_asr,
-            clean_mode: settings.clean_mode_of(selected_asr) && settings.asr_supports_clean_mode(),
+            clean_mode: has_clean && settings.asr_supports_clean_mode(),
             cohere_native_timestamps: matches!(
                 settings.asr_timing_of(selected_asr),
                 crate::settings::AsrTiming::Builtin

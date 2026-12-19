@@ -302,9 +302,14 @@ fn render_internal(
     }
 
     if opts.transcript.is_none() && is_ja && tuning.drop_pure_filler_cues {
-        let has_non_filler = sentences.translation_sentences.iter().any(|s| !is_ja_pure_filler(&s.text));
+        let has_non_filler = sentences
+            .translation_sentences
+            .iter()
+            .any(|s| !is_ja_pure_filler(&s.text));
         if has_non_filler {
-            sentences.translation_sentences.retain(|s| !is_ja_pure_filler(&s.text));
+            sentences
+                .translation_sentences
+                .retain(|s| !is_ja_pure_filler(&s.text));
             for (idx, sentence) in sentences.translation_sentences.iter_mut().enumerate() {
                 sentence.sentence_id = idx + 1;
             }
