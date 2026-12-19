@@ -841,18 +841,18 @@ fn erff_approx(x: f32) -> f32 {
 fn decode_slice(raw: &[u8], dtype: Dtype, dst: &mut [f32]) {
     match dtype {
         Dtype::F32 => {
-            for (chunk, out) in raw.chunks_exact(4).zip(dst.iter_mut()) {
-                *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for (chunk, out) in raw.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+                *out = f32::from_le_bytes(*chunk);
             }
         }
         Dtype::F16 => {
-            for (chunk, out) in raw.chunks_exact(2).zip(dst.iter_mut()) {
-                *out = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+            for (chunk, out) in raw.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                *out = f16::from_le_bytes(*chunk).to_f32();
             }
         }
         Dtype::BF16 => {
-            for (chunk, out) in raw.chunks_exact(2).zip(dst.iter_mut()) {
-                *out = bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+            for (chunk, out) in raw.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
+                *out = bf16::from_le_bytes(*chunk).to_f32();
             }
         }
         _ => dst.fill(0.0),
