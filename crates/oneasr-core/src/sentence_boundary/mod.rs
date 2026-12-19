@@ -67,10 +67,18 @@ fn vad_gap_split_points_with(
                 return None;
             }
             if exempt_sec > split_sec && gap <= exempt_sec {
+                let prev = i
+                    .checked_sub(1)
+                    .and_then(|p| words.get(p))
+                    .map(|w| w.word.as_str())
+                    .unwrap_or("");
                 let left = pair[0].word.as_str();
                 let right = pair[1].word.as_str();
                 let next2 = words.get(i + 2).map(|w| w.word.as_str()).unwrap_or("");
-                let budoux_glued = tuning.use_budoux_ja && budoux::is_ja_budoux_glued(left, right);
+                let budoux_glued = tuning.use_budoux_ja
+                    && !boundary_rules::is_japanese_spoken_end(prev, left, right, next2)
+                    && !boundary_rules::is_ja_turn_start_after(left, right, next2)
+                    && budoux::is_ja_budoux_glued(left, right);
                 let lexical_bound = !has_break_terminal_punctuation(left)
                     && !boundary_rules::is_ja_pure_filler(left)
                     && !boundary_rules::is_ja_pure_filler(right)

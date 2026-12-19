@@ -173,10 +173,7 @@ fn can_merge(
             profile.length_grace_units(),
         );
     }
-    let budoux_glued = tuning.use_budoux_ja
-        && !filler_edge
-        && super::budoux::is_ja_budoux_glued(last_word, first_right);
-    if is_japanese_lexical_bind(last_word, first_right) || budoux_glued {
+    if is_japanese_lexical_bind(last_word, first_right) {
         if gap > lexical_gap_cap {
             return false;
         }
@@ -209,6 +206,26 @@ fn can_merge(
         && !is_ja_address_greeting_bind(last_word, first_right)
     {
         return false;
+    }
+    if tuning.use_budoux_ja
+        && !filler_edge
+        && super::budoux::is_ja_budoux_glued(last_word, first_right)
+    {
+        if gap > lexical_gap_cap {
+            return false;
+        }
+        if cue_end(words, right) - cue_start(words, left) > lexical_dur_cap {
+            return false;
+        }
+        return !pair_exceeds_caps(
+            words,
+            left,
+            right,
+            profile,
+            unit_cap,
+            char_cap,
+            profile.length_grace_units(),
+        );
     }
     if gap > WATCHABILITY_GAP_SEC {
         return false;
