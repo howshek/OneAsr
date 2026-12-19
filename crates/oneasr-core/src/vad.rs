@@ -3,6 +3,7 @@ use std::path::Path;
 use fireredvad::{Vad, VadConfig};
 
 use crate::asr::AsrError;
+use crate::settings::TuningConfig;
 
 const SILENCE_LOOKBACK: f32 = 30.0;
 const MIN_SILENCE_PREFER: f32 = 0.5;
@@ -20,19 +21,23 @@ pub struct Chunk {
     pub end: f32,
 }
 
-const VAD_MIN_SILENCE_FRAME: usize = 10;
-
-fn vad_config() -> VadConfig {
+fn vad_config(tuning: &TuningConfig) -> VadConfig {
     VadConfig {
-        min_silence_frame: VAD_MIN_SILENCE_FRAME,
+        speech_threshold: tuning.vad_speech_threshold,
+        min_speech_frame: tuning.vad_min_speech_frame,
+        min_silence_frame: tuning.vad_min_silence_frame,
         ..VadConfig::default()
     }
 }
 
 pub fn run_vad(wav_path: &Path) -> Result<Vec<(f32, f32)>, AsrError> {
+    run_vad_with(wav_path, &TuningConfig::default())
+}
+
+pub fn run_vad_with(wav_path: &Path, tuning: &TuningConfig) -> Result<Vec<(f32, f32)>, AsrError> {
     let vad = Vad::new().map_err(|e| AsrError::Other(format!("VAD init failed: {e}")))?;
     let out = vad
-        .detect_wav(wav_path, &vad_config())
+        .detect_wav(wav_path, &vad_config(tuning))
         .map_err(|e| AsrError::Other(format!("VAD detect failed: {e}")))?;
     Ok(out.timestamps)
 }
@@ -237,9 +242,17 @@ pub fn merge_close_segments(segments: &[(f64, f64)], max_gap: f64) -> Vec<(f64, 
 /// 把原始 VAD 语音段整理成精修窗口：排序、合并近邻、每段垫边。
 /// 垫边后相邻窗口不会重叠（合并阈值 2.0 > 两侧垫边之和 0.8）。
 pub fn refine_windows(segments: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let core = merge_close_segments(segments, REFINE_MERGE_GAP_SEC);
+    refine_windows_with(segments, REFINE_MERGE_GAP_SEC, REFINE_PAD_SEC)
+}
+
+pub fn refine_windows_with(
+    segments: &[(f64, f64)],
+    merge_gap_sec: f64,
+    pad_sec: f64,
+) -> Vec<(f64, f64)> {
+    let core = merge_close_segments(segments, merge_gap_sec);
     core.iter()
-        .map(|(s, e)| ((s - REFINE_PAD_SEC).max(0.0), e + REFINE_PAD_SEC))
+        .map(|(s, e)| ((s - pad_sec).max(0.0), e + pad_sec))
         .collect()
 }
 
@@ -249,13 +262,26 @@ pub fn refine_windows(segments: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// - 中点离最近窗口超过容差 → `None`（词在长静音区，多为幻觉，丢弃）；
 /// - 保留的词夹进所属窗口，结尾再不超过下一个保留词的开头。
 pub fn refine_word_times(times: &[(f64, f64)], segments: &[(f64, f64)]) -> Vec<Option<(f64, f64)>> {
+    refine_word_times_with(times, segments, &TuningConfig::default())
+}
+
+pub fn refine_word_times_with(
+    times: &[(f64, f64)],
+    segments: &[(f64, f64)],
+    tuning: &TuningConfig,
+) -> Vec<Option<(f64, f64)>> {
     if segments.is_empty() {
         return times.iter().map(|t| Some(*t)).collect();
     }
-    let windows = refine_windows(segments);
+    let windows = refine_windows_with(
+        segments,
+        tuning.vad_refine_merge_gap_sec,
+        tuning.vad_refine_pad_sec,
+    );
     if windows.is_empty() {
         return times.iter().map(|t| Some(*t)).collect();
     }
+    let attach_sec = tuning.vad_refine_attach_sec;
     let mut out: Vec<Option<(f64, f64)>> = Vec::with_capacity(times.len());
     for &(s, e) in times {
         let mid = (s + e) / 2.0;
@@ -268,7 +294,7 @@ pub fn refine_word_times(times: &[(f64, f64)], segments: &[(f64, f64)]) -> Vec<O
             } else {
                 0.0
             };
-            if dist <= REFINE_ATTACH_SEC && best.is_none_or(|(_, bd)| dist < bd) {
+            if dist <= attach_sec && best.is_none_or(|(_, bd)| dist < bd) {
                 best = Some((i, dist));
             }
         }
@@ -326,11 +352,21 @@ pub fn build_compression_map(
     chunk_end: f64,
     segments: &[(f64, f64)],
 ) -> Option<CompressionMap> {
-    let fragments = merge_close_segments(segments, REFINE_MERGE_GAP_SEC);
+    build_compression_map_with(chunk_start, chunk_end, segments, &TuningConfig::default())
+}
+
+pub fn build_compression_map_with(
+    chunk_start: f64,
+    chunk_end: f64,
+    segments: &[(f64, f64)],
+    tuning: &TuningConfig,
+) -> Option<CompressionMap> {
+    let fragments = merge_close_segments(segments, tuning.vad_refine_merge_gap_sec);
+    let pad = tuning.vad_refine_pad_sec;
     let mut orig_pieces: Vec<(f64, f64)> = Vec::new();
     for (s, e) in fragments {
-        let ps = (s - REFINE_PAD_SEC).max(chunk_start);
-        let pe = (e + REFINE_PAD_SEC).min(chunk_end);
+        let ps = (s - pad).max(chunk_start);
+        let pe = (e + pad).min(chunk_end);
         if pe <= ps {
             continue;
         }
@@ -404,10 +440,10 @@ impl CompressionMap {
     }
 }
 
-fn push_padded(chunks: &mut Vec<Chunk>, (s, e): (f64, f64)) {
+fn push_padded_with(chunks: &mut Vec<Chunk>, (s, e): (f64, f64), pad_sec: f64) {
     chunks.push(Chunk {
-        start: (s - REFINE_PAD_SEC).max(0.0) as f32,
-        end: (e + REFINE_PAD_SEC) as f32,
+        start: (s - pad_sec).max(0.0) as f32,
+        end: (e + pad_sec) as f32,
     });
 }
 
@@ -464,11 +500,21 @@ pub fn transcript_align_blocks(speech: &[(f64, f64)]) -> Vec<(f64, f64)> {
 ///   块界不越过 `duration`；
 /// - 没有语音段时回落固定切块。
 pub fn plan_chunks_refined(duration: f32, speech: &[(f32, f32)], chunk_sec: f32) -> Vec<Chunk> {
+    plan_chunks_refined_with(duration, speech, chunk_sec, &TuningConfig::default())
+}
+
+pub fn plan_chunks_refined_with(
+    duration: f32,
+    speech: &[(f32, f32)],
+    chunk_sec: f32,
+    tuning: &TuningConfig,
+) -> Vec<Chunk> {
     let pairs64: Vec<(f64, f64)> = speech
         .iter()
         .map(|(s, e)| (f64::from(*s), f64::from(*e)))
         .collect();
-    let fragments = merge_close_segments(&pairs64, REFINE_MERGE_GAP_SEC);
+    let fragments = merge_close_segments(&pairs64, tuning.vad_refine_merge_gap_sec);
+    let pad = tuning.vad_refine_pad_sec;
     if fragments.is_empty() {
         return plan_chunks(duration, &[], chunk_sec);
     }
@@ -478,7 +524,7 @@ pub fn plan_chunks_refined(duration: f32, speech: &[(f32, f32)], chunk_sec: f32)
     for frag in fragments {
         if frag.1 - frag.0 > f64::from(chunk_sec) {
             if let Some(c) = cur.take() {
-                push_padded(&mut chunks, c);
+                push_padded_with(&mut chunks, c, pad);
             }
             let (fs, fe) = (frag.0 as f32, frag.1 as f32);
             let shifted: Vec<(f32, f32)> = silences
@@ -498,10 +544,10 @@ pub fn plan_chunks_refined(duration: f32, speech: &[(f32, f32)], chunk_sec: f32)
             // 再往里垫会让相邻子块重叠同一段音频。片段与相邻片段间隔 ≥2s
             // （合并阈值），外侧垫边也不会与前后的块重叠。
             if let Some(first) = subs.first_mut() {
-                first.start = (first.start - REFINE_PAD_SEC as f32).max(0.0);
+                first.start = (first.start - pad as f32).max(0.0);
             }
             if let Some(last) = subs.last_mut() {
-                last.end += REFINE_PAD_SEC as f32;
+                last.end += pad as f32;
             }
             chunks.extend(subs);
             continue;
@@ -512,7 +558,7 @@ pub fn plan_chunks_refined(duration: f32, speech: &[(f32, f32)], chunk_sec: f32)
                 let gap = frag.0 - c.1;
                 let span = frag.1 - c.0;
                 if gap > REFINE_BREAK_GAP_SEC || span > f64::from(chunk_sec) {
-                    push_padded(&mut chunks, c);
+                    push_padded_with(&mut chunks, c, pad);
                     cur = Some(frag);
                 } else {
                     cur = Some((c.0, frag.1));
@@ -521,7 +567,7 @@ pub fn plan_chunks_refined(duration: f32, speech: &[(f32, f32)], chunk_sec: f32)
         }
     }
     if let Some(c) = cur {
-        push_padded(&mut chunks, c);
+        push_padded_with(&mut chunks, c, pad);
     }
     // 块不得越过媒体时长（末段的垫边会被截掉）：压缩映射与切音频都按块界走，
     // 块界越过文件尾会让映射表比实际音频长，词时间随之偏到媒体之外。

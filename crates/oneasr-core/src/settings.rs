@@ -28,6 +28,200 @@ pub const ASR_BATCH_DEFAULT: usize = 1;
 
 pub const DEFAULT_THEME_ID: &str = "celadon";
 
+pub const VAD_SPEECH_THRESHOLD_DEFAULT: f32 = 0.4;
+pub const VAD_MIN_SILENCE_FRAME_DEFAULT: usize = 10;
+pub const VAD_MIN_SPEECH_FRAME_DEFAULT: usize = 20;
+pub const VAD_REFINE_MERGE_GAP_DEFAULT_SEC: f64 = 2.0;
+pub const VAD_REFINE_PAD_DEFAULT_SEC: f64 = 0.4;
+pub const VAD_REFINE_ATTACH_DEFAULT_SEC: f64 = 1.0;
+pub const VAD_REFINE_GAP_SPLIT_DEFAULT_SEC: f64 = 2.0;
+pub const VAD_GAP_LEXICAL_EXEMPT_DEFAULT_SEC: f64 = 5.0;
+pub const LEXICAL_BIND_MERGE_GAP_DEFAULT_SEC: f64 = 4.5;
+pub const MERGE_BUDGET_DEFAULT_SEC: f64 = 6.0;
+pub const MIN_CUE_DURATION_DEFAULT_MS: u64 = 600;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TuningConfig {
+    #[serde(default = "default_vad_speech_threshold")]
+    pub vad_speech_threshold: f32,
+
+    #[serde(default = "default_vad_min_silence_frame")]
+    pub vad_min_silence_frame: usize,
+
+    #[serde(default = "default_vad_min_speech_frame")]
+    pub vad_min_speech_frame: usize,
+
+    #[serde(default = "default_vad_refine_merge_gap_sec")]
+    pub vad_refine_merge_gap_sec: f64,
+
+    #[serde(default = "default_vad_refine_pad_sec")]
+    pub vad_refine_pad_sec: f64,
+
+    #[serde(default = "default_vad_refine_attach_sec")]
+    pub vad_refine_attach_sec: f64,
+
+    #[serde(default = "default_vad_refine_gap_split_sec")]
+    pub vad_refine_gap_split_sec: f64,
+
+    #[serde(default = "default_vad_gap_lexical_exempt_sec")]
+    pub vad_gap_lexical_exempt_sec: f64,
+
+    #[serde(default = "default_lexical_bind_merge_gap_sec")]
+    pub lexical_bind_merge_gap_sec: f64,
+
+    #[serde(default = "default_merge_budget_sec")]
+    pub merge_budget_sec: f64,
+
+    #[serde(default = "default_min_cue_duration_ms")]
+    pub min_cue_duration_ms: u64,
+
+    #[serde(default = "default_collapse_ja_filler_runs")]
+    pub collapse_ja_filler_runs: bool,
+
+    #[serde(default)]
+    pub drop_pure_filler_cues: bool,
+}
+
+fn default_vad_speech_threshold() -> f32 {
+    VAD_SPEECH_THRESHOLD_DEFAULT
+}
+
+fn default_vad_min_silence_frame() -> usize {
+    VAD_MIN_SILENCE_FRAME_DEFAULT
+}
+
+fn default_vad_min_speech_frame() -> usize {
+    VAD_MIN_SPEECH_FRAME_DEFAULT
+}
+
+fn default_vad_refine_merge_gap_sec() -> f64 {
+    VAD_REFINE_MERGE_GAP_DEFAULT_SEC
+}
+
+fn default_vad_refine_pad_sec() -> f64 {
+    VAD_REFINE_PAD_DEFAULT_SEC
+}
+
+fn default_vad_refine_attach_sec() -> f64 {
+    VAD_REFINE_ATTACH_DEFAULT_SEC
+}
+
+fn default_vad_refine_gap_split_sec() -> f64 {
+    VAD_REFINE_GAP_SPLIT_DEFAULT_SEC
+}
+
+fn default_vad_gap_lexical_exempt_sec() -> f64 {
+    VAD_GAP_LEXICAL_EXEMPT_DEFAULT_SEC
+}
+
+fn default_lexical_bind_merge_gap_sec() -> f64 {
+    LEXICAL_BIND_MERGE_GAP_DEFAULT_SEC
+}
+
+fn default_merge_budget_sec() -> f64 {
+    MERGE_BUDGET_DEFAULT_SEC
+}
+
+fn default_min_cue_duration_ms() -> u64 {
+    MIN_CUE_DURATION_DEFAULT_MS
+}
+
+fn default_collapse_ja_filler_runs() -> bool {
+    true
+}
+
+impl Default for TuningConfig {
+    fn default() -> Self {
+        Self {
+            vad_speech_threshold: default_vad_speech_threshold(),
+            vad_min_silence_frame: default_vad_min_silence_frame(),
+            vad_min_speech_frame: default_vad_min_speech_frame(),
+            vad_refine_merge_gap_sec: default_vad_refine_merge_gap_sec(),
+            vad_refine_pad_sec: default_vad_refine_pad_sec(),
+            vad_refine_attach_sec: default_vad_refine_attach_sec(),
+            vad_refine_gap_split_sec: default_vad_refine_gap_split_sec(),
+            vad_gap_lexical_exempt_sec: default_vad_gap_lexical_exempt_sec(),
+            lexical_bind_merge_gap_sec: default_lexical_bind_merge_gap_sec(),
+            merge_budget_sec: default_merge_budget_sec(),
+            min_cue_duration_ms: default_min_cue_duration_ms(),
+            collapse_ja_filler_runs: default_collapse_ja_filler_runs(),
+            drop_pure_filler_cues: false,
+        }
+    }
+}
+
+fn clamp_f32_or(val: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+fn clamp_f64_or(val: f64, default: f64, lo: f64, hi: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+impl TuningConfig {
+    pub fn normalize(&mut self) {
+        self.vad_speech_threshold = clamp_f32_or(
+            self.vad_speech_threshold,
+            VAD_SPEECH_THRESHOLD_DEFAULT,
+            0.05,
+            0.95,
+        );
+        self.vad_min_silence_frame = self.vad_min_silence_frame.clamp(1, 200);
+        self.vad_min_speech_frame = self.vad_min_speech_frame.clamp(1, 200);
+        self.vad_refine_merge_gap_sec = clamp_f64_or(
+            self.vad_refine_merge_gap_sec,
+            VAD_REFINE_MERGE_GAP_DEFAULT_SEC,
+            0.2,
+            30.0,
+        );
+        self.vad_refine_pad_sec = clamp_f64_or(
+            self.vad_refine_pad_sec,
+            VAD_REFINE_PAD_DEFAULT_SEC,
+            0.0,
+            2.0,
+        );
+        self.vad_refine_attach_sec = clamp_f64_or(
+            self.vad_refine_attach_sec,
+            VAD_REFINE_ATTACH_DEFAULT_SEC,
+            0.0,
+            5.0,
+        );
+        self.vad_refine_gap_split_sec = clamp_f64_or(
+            self.vad_refine_gap_split_sec,
+            VAD_REFINE_GAP_SPLIT_DEFAULT_SEC,
+            0.2,
+            120.0,
+        );
+        self.vad_gap_lexical_exempt_sec = clamp_f64_or(
+            self.vad_gap_lexical_exempt_sec,
+            VAD_GAP_LEXICAL_EXEMPT_DEFAULT_SEC,
+            0.0,
+            30.0,
+        );
+        self.lexical_bind_merge_gap_sec = clamp_f64_or(
+            self.lexical_bind_merge_gap_sec,
+            LEXICAL_BIND_MERGE_GAP_DEFAULT_SEC,
+            0.5,
+            30.0,
+        );
+        self.merge_budget_sec = clamp_f64_or(
+            self.merge_budget_sec,
+            MERGE_BUDGET_DEFAULT_SEC,
+            2.0,
+            30.0,
+        );
+        self.min_cue_duration_ms = self.min_cue_duration_ms.min(5000);
+    }
+}
+
 pub const CHUNK_TARGET_PRESETS: &[(u32, &str)] = &[
     (30, "30"),
     (60, "60"),
@@ -168,6 +362,10 @@ pub struct Settings {
     /// 默认关 = 现状管线行为逐字不变。
     #[serde(default)]
     pub vad_refine: bool,
+
+    /// 可热调的 VAD 与字幕后处理参数（直接编辑 settings.json 生效，无需重编译）。
+    #[serde(default)]
+    pub tuning: TuningConfig,
 
     /// 欢迎向导是否走过。两个来源故意不同：全新无文件走 `Default`
     /// （false，向导要出现），老配置文件缺字段走 serde 默认（true，
@@ -329,6 +527,7 @@ impl Default for Settings {
             sound: default_sound(),
             close_to_tray: default_close_to_tray(),
             vad_refine: false,
+            tuning: TuningConfig::default(),
 
             welcome_done: false,
             legacy_ui_sound: None,
@@ -475,6 +674,7 @@ impl Settings {
         }
         self.chunk_target_seconds = clamp_chunk_target_seconds(self.chunk_target_seconds);
         self.asr_batch = clamp_asr_batch(self.asr_batch);
+        self.tuning.normalize();
         // backend 只许三值：无法识别的字符串在引擎里解析成 Auto（见
         // resolve_compute_backend），但留在档里会让回退资格判断读不懂。
         // 钳回 auto 并记一笔，与其他修复项同一惯例。

@@ -910,7 +910,11 @@ impl<'a> Pipeline<'a> {
             TimingSource::Aligner(id) => self.stage_align_all(id, &conv, &vad, &asr, work)?,
         };
         if vad.vad_refine {
-            align.words = Self::refine_words(align.words, &vad.speech_segments);
+            align.words = Self::refine_words_with(
+                align.words,
+                &vad.speech_segments,
+                &self.settings.tuning,
+            );
         }
         let t = std::time::Instant::now();
         let output = self.stage_export(
@@ -1052,10 +1056,19 @@ impl<'a> Pipeline<'a> {
 
     /// VAD 精修（词级）：按规划阶段的语音段把词归属到窗口，丢弃落在长静音区
     /// 的词（多为幻觉），保留词的时间戳夹进窗口。无语音段时原样保留。
+    #[cfg(test)]
     fn refine_words(words: Vec<WordToken>, segments: &[(f64, f64)]) -> Vec<WordToken> {
+        Self::refine_words_with(words, segments, &crate::settings::TuningConfig::default())
+    }
+
+    fn refine_words_with(
+        words: Vec<WordToken>,
+        segments: &[(f64, f64)],
+        tuning: &crate::settings::TuningConfig,
+    ) -> Vec<WordToken> {
         let total = words.len();
         let times: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
-        let refined = vad::refine_word_times(&times, segments);
+        let refined = vad::refine_word_times_with(&times, segments, tuning);
         let kept: Vec<WordToken> = words
             .into_iter()
             .zip(refined)
@@ -1182,7 +1195,7 @@ impl<'a> Pipeline<'a> {
         work.add_stage_ms(AsrStage::Converting.key(), ms_of(t));
         self.cancel.check()?;
         let speech_segments: Vec<(f64, f64)> = if self.settings.vad_refine {
-            match vad::run_vad(&conv.wav_path) {
+            match vad::run_vad_with(&conv.wav_path, &self.settings.tuning) {
                 Ok(speech) => speech
                     .iter()
                     .map(|(s, e)| (f64::from(*s), f64::from(*e)))
@@ -1300,12 +1313,17 @@ impl<'a> Pipeline<'a> {
 
         let refine = self.settings.vad_refine;
         let (chunks, speech_segments) = if conv.duration > conv.chunk_sec || refine {
-            match vad::run_vad(&conv.wav_path) {
+            match vad::run_vad_with(&conv.wav_path, &self.settings.tuning) {
                 Ok(speech) => {
                     let silences =
                         vad::speech_to_silences(&speech, conv.duration, vad::MIN_SILENCE_MICRO);
                     let planned = if refine {
-                        vad::plan_chunks_refined(conv.duration, &speech, conv.chunk_sec)
+                        vad::plan_chunks_refined_with(
+                            conv.duration,
+                            &speech,
+                            conv.chunk_sec,
+                            &self.settings.tuning,
+                        )
                     } else {
                         vad::plan_chunks_with_quiet(
                             conv.duration,
@@ -1514,10 +1532,11 @@ impl<'a> Pipeline<'a> {
             for &i in group {
                 let chunk = &vad.chunks[i];
                 let map = if vad.vad_refine {
-                    vad::build_compression_map(
+                    vad::build_compression_map_with(
                         f64::from(chunk.start),
                         f64::from(chunk.end),
                         &vad.speech_segments,
+                        &self.settings.tuning,
                     )
                 } else {
                     None
@@ -1703,7 +1722,14 @@ impl<'a> Pipeline<'a> {
         report: &Transcript,
         map: Option<&vad::CompressionMap>,
     ) -> Vec<ChunkSegment> {
-        let text = clean_asr_text(&report.text);
+        let seg_lang = segment_lang(force_lang, report);
+        let mut text = clean_asr_text(&report.text);
+        if self.settings.tuning.collapse_ja_filler_runs
+            && report.words.is_none()
+            && to_lang_key(&seg_lang) == "ja"
+        {
+            text = crate::sentence_boundary::collapse_ja_filler_runs_text(&text);
+        }
         if text.is_empty() {
             work.commit_bytes(
                 StageKey::chunk(i),
@@ -1766,7 +1792,7 @@ impl<'a> Pipeline<'a> {
             start: chunk.start as f64,
             end: chunk.end as f64,
             text,
-            lang: segment_lang(force_lang, report),
+            lang: seg_lang,
             words,
         };
         work.commit_bytes(
@@ -1968,7 +1994,12 @@ impl<'a> Pipeline<'a> {
             } else {
                 let chunk_tmp = conv.chunk_tmp();
                 let map = if vad.vad_refine {
-                    vad::build_compression_map(seg.start_sec, seg.end_sec, &vad.speech_segments)
+                    vad::build_compression_map_with(
+                        seg.start_sec,
+                        seg.end_sec,
+                        &vad.speech_segments,
+                        &self.settings.tuning,
+                    )
                 } else {
                     None
                 };
@@ -2336,7 +2367,9 @@ impl<'a> Pipeline<'a> {
             vad_refine,
             words.clone(),
         );
-        let rendered = timeline::render(
+        let min_cue_duration_ms = (self.settings.tuning.min_cue_duration_ms > 0)
+            .then_some(self.settings.tuning.min_cue_duration_ms);
+        let rendered = timeline::render_with_tuning(
             &measured,
             &RenderOptions {
                 preset: None,
@@ -2351,9 +2384,10 @@ impl<'a> Pipeline<'a> {
                 vtt: self.settings.output_vtt,
                 ass: self.settings.output_ass,
                 json: self.settings.output_json,
-                min_cue_duration_ms: None,
+                min_cue_duration_ms,
                 beautify: self.settings.subtitle_beautify,
             },
+            &self.settings.tuning,
         )
         .map_err(AsrError::Other)?;
         let srt_body = rendered.srt;

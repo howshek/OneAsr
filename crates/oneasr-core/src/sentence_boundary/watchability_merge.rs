@@ -1,9 +1,10 @@
 use super::preset::SubtitleLengthPreset;
 use crate::sentence_boundary::WordTokenDto;
+use crate::settings::TuningConfig;
 
 use super::boundary_rules::{
     is_case_particle_before_predicate, is_connector_like, is_discourse_marker_text,
-    is_function_word_left, is_ja_address_greeting_bind, is_ja_turn_start_after,
+    is_function_word_left, is_ja_address_greeting_bind, is_ja_pure_filler, is_ja_turn_start_after,
     is_japanese_lexical_bind, is_japanese_spoken_end, is_line_start_bound_particle,
     is_open_genitive_link, is_split_hai, strip_token,
 };
@@ -13,7 +14,6 @@ use super::util::join_words;
 const FLASH_SEC: f64 = 0.8;
 const ORPHAN_TAIL_MAX_SEC: f64 = 1.5;
 const WATCHABILITY_GAP_SEC: f64 = 0.8;
-const MERGE_BUDGET_SEC: f64 = 6.0;
 
 const ORPHAN_MERGE_BUDGET_SEC: f64 = 7.5;
 const ORPHAN_TAIL_LATIN_UNITS: f64 = 4.0;
@@ -27,12 +27,31 @@ struct Cue {
     end: usize,
 }
 
+#[cfg(test)]
 pub(super) fn merge_watchability_spans(
     words: &[WordTokenDto],
     spans: &[(usize, usize)],
     profile: &dyn LanguageProfile,
     preset: SubtitleLengthPreset,
     hard_boundaries: &std::collections::HashSet<usize>,
+) -> Vec<(usize, usize)> {
+    merge_watchability_spans_with(
+        words,
+        spans,
+        profile,
+        preset,
+        hard_boundaries,
+        &TuningConfig::default(),
+    )
+}
+
+pub(super) fn merge_watchability_spans_with(
+    words: &[WordTokenDto],
+    spans: &[(usize, usize)],
+    profile: &dyn LanguageProfile,
+    preset: SubtitleLengthPreset,
+    hard_boundaries: &std::collections::HashSet<usize>,
+    tuning: &TuningConfig,
 ) -> Vec<(usize, usize)> {
     if spans.len() < 2 || words.is_empty() {
         return spans.to_vec();
@@ -61,12 +80,13 @@ pub(super) fn merge_watchability_spans(
                 hard_limit,
                 char_limit,
                 profile,
+                tuning,
             ));
         }
     }
     if !segment.is_empty() {
         out.extend(merge_segment(
-            words, segment, hard_limit, char_limit, profile,
+            words, segment, hard_limit, char_limit, profile, tuning,
         ));
     }
     out.into_iter().map(|c| (c.start, c.end)).collect()
@@ -78,6 +98,7 @@ fn merge_segment(
     hard_limit: f64,
     char_limit: f64,
     profile: &dyn LanguageProfile,
+    tuning: &TuningConfig,
 ) -> Vec<Cue> {
     let mut pass1: Vec<Cue> = Vec::with_capacity(cues.len());
     let mut i = 0usize;
@@ -88,7 +109,7 @@ fn merge_segment(
         }
         let left = cues[i];
         let right = cues[i + 1];
-        if can_merge(words, left, right, hard_limit, char_limit, profile) {
+        if can_merge(words, left, right, hard_limit, char_limit, profile, tuning) {
             pass1.push(merge_pair(left, right));
             i += 2;
         } else {
@@ -96,7 +117,7 @@ fn merge_segment(
             i += 1;
         }
     }
-    absorb_flash(words, pass1, hard_limit, char_limit, profile)
+    absorb_flash(words, pass1, hard_limit, char_limit, profile, tuning)
 }
 
 fn merge_pair(left: Cue, right: Cue) -> Cue {
@@ -113,6 +134,7 @@ fn can_merge(
     unit_cap: f64,
     char_cap: f64,
     profile: &dyn LanguageProfile,
+    tuning: &TuningConfig,
 ) -> bool {
     if left.end + 1 != right.start {
         return false;
@@ -124,12 +146,21 @@ fn can_merge(
         .get(right.start + 1)
         .map(|w| w.word.as_str())
         .unwrap_or("");
+    let merge_budget = tuning.merge_budget_sec;
+    let orphan_merge_budget = (merge_budget + 1.5).max(ORPHAN_MERGE_BUDGET_SEC);
+    let filler_edge = is_ja_pure_filler(last_word) || is_ja_pure_filler(first_right);
+    let lexical_gap_cap = if filler_edge {
+        ORPHAN_TAIL_MAX_SEC
+    } else {
+        tuning.lexical_bind_merge_gap_sec.max(ORPHAN_TAIL_MAX_SEC)
+    };
+    let lexical_dur_cap = merge_budget.max(lexical_gap_cap + 2.5);
 
     if is_line_start_bound_particle(first_right) && !is_split_hai(first_right, next2) {
-        if gap > ORPHAN_TAIL_MAX_SEC {
+        if gap > lexical_gap_cap {
             return false;
         }
-        if cue_end(words, right) - cue_start(words, left) > MERGE_BUDGET_SEC {
+        if cue_end(words, right) - cue_start(words, left) > lexical_dur_cap {
             return false;
         }
         return !pair_exceeds_caps(
@@ -143,10 +174,10 @@ fn can_merge(
         );
     }
     if is_japanese_lexical_bind(last_word, first_right) {
-        if gap > ORPHAN_TAIL_MAX_SEC {
+        if gap > lexical_gap_cap {
             return false;
         }
-        if cue_end(words, right) - cue_start(words, left) > MERGE_BUDGET_SEC {
+        if cue_end(words, right) - cue_start(words, left) > lexical_dur_cap {
             return false;
         }
         return !pair_exceeds_caps(
@@ -180,16 +211,13 @@ fn can_merge(
         return false;
     }
     let pair_dur = cue_end(words, right) - cue_start(words, left);
-    if pair_dur > ORPHAN_MERGE_BUDGET_SEC {
+    if pair_dur > orphan_merge_budget {
         return false;
     }
 
     let right_orphan =
         is_orphan_tail(words, right, profile) && !is_orphan_tail(words, left, profile);
     if right_orphan {
-        if pair_dur > ORPHAN_MERGE_BUDGET_SEC {
-            return false;
-        }
         return !pair_exceeds_caps(
             words,
             left,
@@ -203,9 +231,6 @@ fn can_merge(
     let left_orphan =
         is_orphan_tail(words, left, profile) && !is_orphan_tail(words, right, profile);
     if left_orphan {
-        if pair_dur > ORPHAN_MERGE_BUDGET_SEC {
-            return false;
-        }
         let grace = if cue_duration(words, right) >= FLASH_SEC {
             ORPHAN_MERGE_GRACE_UNITS
         } else {
@@ -214,7 +239,7 @@ fn can_merge(
         return !pair_exceeds_caps(words, left, right, profile, unit_cap, char_cap, grace);
     }
 
-    if pair_dur > MERGE_BUDGET_SEC {
+    if pair_dur > merge_budget {
         return false;
     }
 
@@ -305,6 +330,7 @@ fn can_flash_merge(
     unit_cap: f64,
     char_cap: f64,
     profile: &dyn LanguageProfile,
+    tuning: &TuningConfig,
 ) -> bool {
     if left.end + 1 != right.start {
         return false;
@@ -313,7 +339,7 @@ fn can_flash_merge(
     if gap > WATCHABILITY_GAP_SEC {
         return false;
     }
-    if cue_end(words, right) - cue_start(words, left) > MERGE_BUDGET_SEC {
+    if cue_end(words, right) - cue_start(words, left) > tuning.merge_budget_sec {
         return false;
     }
     let last_word = words[left.end].word.as_str();
@@ -363,6 +389,7 @@ fn absorb_flash(
     unit_cap: f64,
     char_cap: f64,
     profile: &dyn LanguageProfile,
+    tuning: &TuningConfig,
 ) -> Vec<Cue> {
     if cues.len() < 2 {
         return cues;
@@ -375,7 +402,7 @@ fn absorb_flash(
         if dur >= FLASH_SEC || i + 1 == cues.len() {
             if dur < FLASH_SEC
                 && let Some(prev) = out.last().copied()
-                && can_flash_merge(words, prev, cur, unit_cap, char_cap, profile)
+                && can_flash_merge(words, prev, cur, unit_cap, char_cap, profile, tuning)
             {
                 let last = out.len() - 1;
                 out[last] = merge_pair(prev, cur);
@@ -387,11 +414,11 @@ fn absorb_flash(
             continue;
         }
         let next = cues[i + 1];
-        if can_flash_merge(words, cur, next, unit_cap, char_cap, profile) {
+        if can_flash_merge(words, cur, next, unit_cap, char_cap, profile, tuning) {
             let merged = merge_pair(cur, next);
             if cue_duration(words, merged) < FLASH_SEC
                 && let Some(prev) = out.last().copied()
-                && can_flash_merge(words, prev, merged, unit_cap, char_cap, profile)
+                && can_flash_merge(words, prev, merged, unit_cap, char_cap, profile, tuning)
             {
                 let last = out.len() - 1;
                 out[last] = merge_pair(prev, merged);
@@ -403,7 +430,7 @@ fn absorb_flash(
             continue;
         }
         if let Some(prev) = out.last().copied()
-            && can_flash_merge(words, prev, cur, unit_cap, char_cap, profile)
+            && can_flash_merge(words, prev, cur, unit_cap, char_cap, profile, tuning)
         {
             let last = out.len() - 1;
             out[last] = merge_pair(prev, cur);

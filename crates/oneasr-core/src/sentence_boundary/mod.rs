@@ -1,4 +1,6 @@
+use crate::settings::TuningConfig;
 use crate::subtitle::beautify::beautify_words_for_subtitle;
+use crate::subtitle::text_rules::has_break_terminal_punctuation;
 use serde::{Deserialize, Serialize};
 
 mod assembly;
@@ -26,9 +28,10 @@ use semantic::{build_split_points_from_hard_boundaries, split_points_to_spans};
 use subtitle_layout::build_subtitle_layout_split_points;
 use types::{SourceSentenceStep2, SplitReason};
 use util::{from_core_words, to_core_words};
-use watchability_merge::merge_watchability_spans;
+use watchability_merge::merge_watchability_spans_with;
 
 pub use assembly::{source_sentences_to_srt, source_sentences_to_vtt};
+pub(crate) use boundary_rules::{collapse_ja_filler_runs_text, is_ja_pure_filler};
 pub use preset::{SubtitleLineBudget, subtitle_line_budget};
 pub use types::{
     BoundaryDecisionKind, SentenceBoundaryRequest, SourceSentence,
@@ -40,17 +43,43 @@ pub(crate) use util::{join_words, spacing_pieces};
 pub use line_break::break_long_lines;
 pub(crate) use util::is_no_space_script;
 
-/// VAD 精修的词间大停顿阈值（秒）：超过它就必须断句、不许合并回去。
-const VAD_REFINE_GAP_SPLIT_SEC: f64 = 2.0;
+#[cfg(test)]
+fn vad_gap_split_points(words: &[WordTokenDto]) -> Vec<(usize, SplitReason)> {
+    vad_gap_split_points_with(words, &TuningConfig::default())
+}
 
 /// 精修开时在词间大停顿处产生硬切点（切在左词之后）。
-fn vad_gap_split_points(words: &[WordTokenDto]) -> Vec<(usize, SplitReason)> {
+/// 在 `vad_refine_gap_split_sec` 到 `vad_gap_lexical_exempt_sec` 之间，
+/// 若左右词触发日语词法绑定或行首助词（且非纯拟声词/句末标点），豁免硬切。
+fn vad_gap_split_points_with(
+    words: &[WordTokenDto],
+    tuning: &TuningConfig,
+) -> Vec<(usize, SplitReason)> {
+    let split_sec = tuning.vad_refine_gap_split_sec;
+    let exempt_sec = tuning.vad_gap_lexical_exempt_sec;
     words
         .windows(2)
         .enumerate()
         .filter_map(|(i, pair)| {
-            (pair[1].start - pair[0].end > VAD_REFINE_GAP_SPLIT_SEC)
-                .then_some((i, SplitReason::VadGap))
+            let gap = pair[1].start - pair[0].end;
+            if gap <= split_sec {
+                return None;
+            }
+            if exempt_sec > split_sec && gap <= exempt_sec {
+                let left = pair[0].word.as_str();
+                let right = pair[1].word.as_str();
+                let next2 = words.get(i + 2).map(|w| w.word.as_str()).unwrap_or("");
+                let lexical_bound = !has_break_terminal_punctuation(left)
+                    && !boundary_rules::is_ja_pure_filler(left)
+                    && !boundary_rules::is_ja_pure_filler(right)
+                    && (boundary_rules::is_japanese_lexical_bind(left, right)
+                        || (boundary_rules::is_line_start_bound_particle(right)
+                            && !boundary_rules::is_split_hai(right, next2)));
+                if lexical_bound {
+                    return None;
+                }
+            }
+            Some((i, SplitReason::VadGap))
         })
         .collect()
 }
@@ -81,6 +110,13 @@ fn normalize_for_grouping(request: &SentenceBoundaryRequest) -> Vec<WordTokenDto
 pub fn build_source_sentences_from_words(
     request: SentenceBoundaryRequest,
 ) -> Result<SourceSentenceStep2, String> {
+    build_source_sentences_from_words_with_tuning(request, &TuningConfig::default())
+}
+
+pub fn build_source_sentences_from_words_with_tuning(
+    request: SentenceBoundaryRequest,
+    tuning: &TuningConfig,
+) -> Result<SourceSentenceStep2, String> {
     if request.words.is_empty() {
         return Err("words is empty".to_string());
     }
@@ -102,7 +138,7 @@ pub fn build_source_sentences_from_words(
     let mut hard_split_points =
         build_split_points_from_hard_boundaries(&normalized_words[..], &*profile);
     if request.vad_refine {
-        hard_split_points.extend(vad_gap_split_points(&normalized_words));
+        hard_split_points.extend(vad_gap_split_points_with(&normalized_words, tuning));
         hard_split_points.sort_by_key(|(index, _)| *index);
         hard_split_points.dedup_by_key(|(index, _)| *index);
     }
@@ -123,8 +159,14 @@ pub fn build_source_sentences_from_words(
     if spans.is_empty() {
         return Err("failed to build sentence spans".to_string());
     }
-    let spans =
-        merge_watchability_spans(&normalized_words, &spans, &*profile, preset, &hard_indices);
+    let spans = merge_watchability_spans_with(
+        &normalized_words,
+        &spans,
+        &*profile,
+        preset,
+        &hard_indices,
+        tuning,
+    );
     let split_points = split_points_from_spans(&spans, &split_points, &hard_indices);
 
     let translation_sentences = build_sentences_from_word_spans(&normalized_words, &spans);

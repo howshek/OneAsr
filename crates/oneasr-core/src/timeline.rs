@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::sentence_boundary::{
     SentenceBoundaryRequest, SourceSentences, WordTokenDto, build_sentences_from_transcript,
-    build_source_sentences_from_words, source_sentences_to_srt,
+    build_source_sentences_from_words_with_tuning, collapse_ja_filler_runs_text, is_ja_pure_filler,
+    source_sentences_to_srt,
 };
+use crate::settings::TuningConfig;
 use crate::subtitle::ass::KaraokeStyle;
 use crate::subtitle::segmenter::WordToken;
 use crate::text_script::{self, TextScript};
@@ -40,6 +42,37 @@ pub(crate) fn apply_min_cue_duration(sentences: &mut SourceSentences, min_ms: u6
         }
         let target = cues[i].start_ms.saturating_add(min_ms);
         cues[i].end_ms = target.min(cues[i + 1].start_ms).max(cues[i].end_ms);
+    }
+}
+
+fn apply_min_cue_duration_tuning(sentences: &mut SourceSentences, min_ms: u64) {
+    if min_ms == 0 || sentences.translation_sentences.is_empty() {
+        return;
+    }
+    let cues = &mut sentences.translation_sentences;
+    let len = cues.len();
+    for i in 0..len {
+        let duration = cues[i].end_ms.saturating_sub(cues[i].start_ms);
+        if duration >= min_ms {
+            continue;
+        }
+        let target_end = cues[i].start_ms.saturating_add(min_ms);
+        let right_cap = if i + 1 < len {
+            cues[i + 1].start_ms
+        } else {
+            target_end
+        };
+        cues[i].end_ms = target_end.min(right_cap).max(cues[i].end_ms);
+
+        let new_dur = cues[i].end_ms.saturating_sub(cues[i].start_ms);
+        if new_dur < min_ms && i > 0 {
+            let prev_end = cues[i - 1].end_ms;
+            if cues[i].start_ms > prev_end {
+                let need = min_ms - new_dur;
+                let avail = cues[i].start_ms - prev_end;
+                cues[i].start_ms -= need.min(avail);
+            }
+        }
     }
 }
 
@@ -195,6 +228,28 @@ pub struct Rendered {
 }
 
 pub fn render(timeline: &Timeline, opts: &RenderOptions) -> Result<Rendered, String> {
+    let default_tuning = TuningConfig {
+        collapse_ja_filler_runs: false,
+        drop_pure_filler_cues: false,
+        ..TuningConfig::default()
+    };
+    render_internal(timeline, opts, &default_tuning, false)
+}
+
+pub fn render_with_tuning(
+    timeline: &Timeline,
+    opts: &RenderOptions,
+    tuning: &TuningConfig,
+) -> Result<Rendered, String> {
+    render_internal(timeline, opts, tuning, true)
+}
+
+fn render_internal(
+    timeline: &Timeline,
+    opts: &RenderOptions,
+    tuning: &TuningConfig,
+    use_extended_min_duration: bool,
+) -> Result<Rendered, String> {
     timeline.ensure_supported()?;
     let stem = crate::paths::media_stem(std::path::Path::new(&timeline.media));
     let request = SentenceBoundaryRequest {
@@ -220,13 +275,20 @@ pub fn render(timeline: &Timeline, opts: &RenderOptions) -> Result<Rendered, Str
     let sentences = match opts.transcript.as_deref() {
         Some(text) => build_sentences_from_transcript(request, text)?,
         None => {
-            let mut s = build_source_sentences_from_words(request)?;
+            let mut s = build_source_sentences_from_words_with_tuning(request, tuning)?;
 
             text_script::convert_sentences(&mut s, opts.script);
             s
         }
     };
     let mut sentences = sentences;
+
+    let is_ja = crate::lang::to_lang_key(&timeline.lang) == "ja";
+    if opts.transcript.is_none() && is_ja && tuning.collapse_ja_filler_runs {
+        for sentence in &mut sentences.translation_sentences {
+            sentence.text = collapse_ja_filler_runs_text(&sentence.text);
+        }
+    }
 
     let beautify = opts.beautify && opts.transcript.is_none();
     if beautify {
@@ -238,8 +300,24 @@ pub fn render(timeline: &Timeline, opts: &RenderOptions) -> Result<Rendered, Str
             .retain(|sentence| !sentence.text.trim().is_empty());
         sentences.sentence_total = sentences.translation_sentences.len();
     }
+
+    if opts.transcript.is_none() && is_ja && tuning.drop_pure_filler_cues {
+        let has_non_filler = sentences.translation_sentences.iter().any(|s| !is_ja_pure_filler(&s.text));
+        if has_non_filler {
+            sentences.translation_sentences.retain(|s| !is_ja_pure_filler(&s.text));
+            for (idx, sentence) in sentences.translation_sentences.iter_mut().enumerate() {
+                sentence.sentence_id = idx + 1;
+            }
+            sentences.sentence_total = sentences.translation_sentences.len();
+        }
+    }
+
     if let Some(min_ms) = opts.min_cue_duration_ms {
-        apply_min_cue_duration(&mut sentences, min_ms);
+        if use_extended_min_duration {
+            apply_min_cue_duration_tuning(&mut sentences, min_ms);
+        } else {
+            apply_min_cue_duration(&mut sentences, min_ms);
+        }
     }
 
     let json = if opts.json {

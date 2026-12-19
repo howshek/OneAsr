@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use cohere_transcribe_wgpu::{
-    AudioInput, Backend as CohereBackend, DeviceSelector, Language, LoadOptions, TimestampMode,
-    TranscribeOptions, Transcriber, TranscriptMode,
+    AudioInput, Backend as CohereBackend, DeviceSelector, Language, LoadOptions, LoadScope,
+    TimestampMode, TranscribeOptions, Transcriber, TranscriptMode,
 };
 
 use crate::diagnostics::trace_log;
@@ -23,6 +23,9 @@ pub(super) struct CohereAsrAdapter {
 
     /// 清洗模式是**每次调用**的参数（不像 Fluid 那样只能加载时定）。
     clean_mode: bool,
+
+    /// 是否需要 Cohere 自带的词级时间轴（外挂外部对齐器时跳过内部对齐头，省显存且提速）。
+    native_timestamps: bool,
 }
 
 impl CohereAsrAdapter {
@@ -30,9 +33,15 @@ impl CohereAsrAdapter {
         model_dir: &Path,
         backend: ComputeBackend,
         clean_mode: bool,
+        native_timestamps: bool,
     ) -> Result<Self, EngineError> {
         let pinned = super::device::device_pinned();
-        let options = |backend: CohereBackend| LoadOptions::new().with_backend(backend);
+        let scope = if native_timestamps {
+            LoadScope::Full
+        } else {
+            LoadScope::NoTimestamps
+        };
+        let options = |b: CohereBackend| LoadOptions::new().with_backend(b).with_scope(scope);
 
         let inner = match (backend, pinned) {
             (ComputeBackend::Cpu, _) => Transcriber::load(model_dir, options(CohereBackend::Cpu)),
@@ -74,6 +83,7 @@ impl CohereAsrAdapter {
                 device_desc: inner.device_description(),
                 inner: Mutex::new(inner),
                 clean_mode,
+                native_timestamps,
             })
             .map_err(|e| EngineError::new(format!("{e:#}")))
     }
@@ -84,10 +94,17 @@ impl CohereAsrAdapter {
 }
 
 /// 翻译成引擎认识的参数。
-fn options_for(req: TranscribeRequest<'_>, clean_mode: bool) -> TranscribeOptions {
-    // 词级时间戳要回来：OneAsr 的时间轴可以走引擎自带（native_timestamps），
-    // 不必外挂对齐器。
-    let mut opts = TranscribeOptions::default().with_timestamps(TimestampMode::Word);
+fn options_for(
+    req: TranscribeRequest<'_>,
+    clean_mode: bool,
+    native_timestamps: bool,
+) -> TranscribeOptions {
+    let ts_mode = if native_timestamps {
+        TimestampMode::Word
+    } else {
+        TimestampMode::None
+    };
+    let mut opts = TranscribeOptions::default().with_timestamps(ts_mode);
 
     // 语言：auto（或空）= 让模型自己检测。注意引擎的默认是**英语**，
     // 想自动检测必须显式传 None，否则中文音频会被按英语转。
@@ -120,22 +137,21 @@ fn transcript_from(out: cohere_transcribe_wgpu::Transcript) -> Transcript {
                 .unwrap_or_default()
         ));
     }
-    let words: Vec<AlignedToken> = out
-        .words
-        .unwrap_or_default()
-        .iter()
-        .map(|w| AlignedToken {
-            text: w.word.clone(),
-            start_sec: w.start_s,
-            end_sec: w.end_s,
-        })
-        .collect();
+    let words: Option<Vec<AlignedToken>> = out.words.map(|ws| {
+        ws.iter()
+            .map(|w| AlignedToken {
+                text: w.word.clone(),
+                start_sec: w.start_s,
+                end_sec: w.end_s,
+            })
+            .collect()
+    });
     Transcript {
         text: out.text.clone(),
         raw_output: out.text,
         // 引擎不回报停止原因：它的重复保护在解码器内部（RepetitionGuard）。
         stop_reason: StopReason::Eos,
-        words: Some(words),
+        words,
         // 模型会检测语种但不回报标签，没有可填的语种。
         detected_language: None,
     }
@@ -147,7 +163,7 @@ impl AsrEngine for CohereAsrAdapter {
             .inner
             .lock()
             .map_err(|_| EngineError::new(crate::i18n::t(crate::i18n::ERR_IO)))?;
-        let options = options_for(req, self.clean_mode);
+        let options = options_for(req, self.clean_mode, self.native_timestamps);
         inner
             .transcribe(AudioInput::Path(req.wav), &options)
             .map(transcript_from)
@@ -172,7 +188,7 @@ mod tests {
 
     #[test]
     fn auto_language_is_passed_as_none_so_the_model_detects_it() {
-        let opts = options_for(req("auto"), false);
+        let opts = options_for(req("auto"), false, true);
         assert_eq!(opts.language, None, "auto 必须让模型自己检测");
         assert_eq!(opts.mode, TranscriptMode::Verbatim);
         assert_eq!(opts.timestamps, TimestampMode::Word);
@@ -180,33 +196,31 @@ mod tests {
 
     #[test]
     fn an_empty_language_is_also_auto() {
-        assert_eq!(options_for(req("  "), false).language, None);
+        assert_eq!(options_for(req("  "), false, true).language, None);
     }
 
     #[test]
     fn a_known_language_is_passed_through() {
-        assert_eq!(options_for(req("zh"), false).language, Some(Language::Zh));
-        assert_eq!(options_for(req("ja"), false).language, Some(Language::Ja));
+        assert_eq!(options_for(req("zh"), false, true).language, Some(Language::Zh));
+        assert_eq!(options_for(req("ja"), false, true).language, Some(Language::Ja));
     }
 
     #[test]
     fn an_unsupported_language_falls_back_to_detection_not_to_english() {
         // 粤语不在它支持的 14 种里：宁可让模型检测，也不要悄悄按英语转。
-        assert_eq!(options_for(req("yue"), false).language, None);
+        assert_eq!(options_for(req("yue"), false, true).language, None);
     }
 
     #[test]
     fn clean_mode_is_a_per_call_option() {
-        assert_eq!(options_for(req("zh"), true).mode, TranscriptMode::Clean);
-        assert_eq!(options_for(req("zh"), false).mode, TranscriptMode::Verbatim);
+        assert_eq!(options_for(req("zh"), true, true).mode, TranscriptMode::Clean);
+        assert_eq!(options_for(req("zh"), false, true).mode, TranscriptMode::Verbatim);
     }
 
     #[test]
-    fn word_timestamps_are_always_requested() {
-        assert_eq!(
-            options_for(req("zh"), false).timestamps,
-            TimestampMode::Word
-        );
+    fn word_timestamps_follow_native_timestamps_flag() {
+        assert_eq!(options_for(req("zh"), false, true).timestamps, TimestampMode::Word);
+        assert_eq!(options_for(req("zh"), false, false).timestamps, TimestampMode::None);
     }
 
     #[test]

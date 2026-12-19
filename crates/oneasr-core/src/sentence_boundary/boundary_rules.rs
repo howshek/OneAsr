@@ -455,6 +455,28 @@ const JA_LINE_START_PARTICLES: &[&str] = &[
     "ので",
     "のに",
     "なので",
+    "のか",
+    "のよ",
+    "のね",
+    "ん",
+    "んだ",
+    "んです",
+    "んで",
+    "んじゃない",
+    "んじゃないの",
+    "んだけど",
+    "んだけれど",
+    "ちゃう",
+    "ちゃった",
+    "ちゃって",
+    "ちゃい",
+    "じゃう",
+    "じゃった",
+    "てる",
+    "てた",
+    "てない",
+    "てくる",
+    "ていく",
     "けど",
     "けれど",
     "けれども",
@@ -685,10 +707,39 @@ pub(super) fn is_split_connector_pair(left: &str, right: &str, connectors: &[&st
     connectors.contains(&comb.as_str())
 }
 
+pub(super) fn is_ja_honorific_prefix_bind(left: &str, right: &str) -> bool {
+    if left.chars().any(|c| {
+        matches!(
+            c,
+            '。' | '.'
+                | '！'
+                | '!'
+                | '？'
+                | '?'
+                | '…'
+                | '，'
+                | '、'
+                | ','
+                | '；'
+                | ';'
+                | '：'
+                | ':'
+        )
+    }) {
+        return false;
+    }
+    if !matches!(strip_token(left), "お" | "ご") {
+        return false;
+    }
+    let r = strip_token(right);
+    !r.is_empty() && !JA_TURN_STARTERS.contains(&r) && ja_has_content(right)
+}
+
 pub(super) fn is_japanese_lexical_bind(left: &str, right: &str) -> bool {
     is_japanese_orthographic_bind(left, right)
         || is_katakana_run_bind(left, right)
         || is_ja_address_greeting_bind(left, right)
+        || is_ja_honorific_prefix_bind(left, right)
         || is_suru_compound_bind(left, right)
         || is_ja_name_suffix_bind(left, right)
         || is_te_auxiliary_bind(left, right)
@@ -873,10 +924,14 @@ pub(super) fn is_japanese_clause_ending_with_peek(left: &str, right: &str, right
     if is_line_start_bound_particle(right) && !is_split_hai(right, right2) {
         return false;
     }
-    if strip_token(left) == "か" {
+    let raw_left = strip_token(left);
+    if matches!(raw_left, "なんだか" | "何だか") {
+        return false;
+    }
+    if raw_left == "か" {
         return !is_ja_ka_stem_continuation(right);
     }
-    let l = strip_ja_end_particles(strip_token(left));
+    let l = strip_ja_end_particles(raw_left);
     if l.is_empty() {
         return false;
     }
@@ -985,6 +1040,110 @@ fn is_ja_da_stem_continuation(right: &str) -> bool {
         || r.starts_with('ぜ')
         || r.starts_with("もん")
         || r.starts_with("もの")
+}
+
+fn is_collapsible_ja_filler_char(c: char) -> bool {
+    matches!(
+        c,
+        'あ' | 'ぁ' | 'ア' | 'ァ' | 'う' | 'ぅ' | 'ウ' | 'ゥ' | 'ん' | 'ン' | 'ふ' | 'フ'
+    )
+}
+
+pub(crate) fn collapse_ja_filler_runs_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 4 {
+        return text.to_string();
+    }
+    let mut step1 = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_collapsible_ja_filler_char(ch) {
+            let start = i;
+            while i < chars.len() && chars[i] == ch {
+                i += 1;
+            }
+            let run_len = i - start;
+            let keep = if run_len >= 4 { 2 } else { run_len };
+            for _ in 0..keep {
+                step1.push(ch);
+            }
+        } else {
+            step1.push(ch);
+            i += 1;
+        }
+    }
+    let c2: Vec<char> = step1.chars().collect();
+    let mut out = String::with_capacity(step1.len());
+    let mut j = 0usize;
+    while j < c2.len() {
+        if let Some(end) = scan_un_repeat_run(&c2, j) {
+            out.push_str("うんうん");
+            j = end;
+        } else {
+            out.push(c2[j]);
+            j += 1;
+        }
+    }
+    out
+}
+
+fn scan_un_repeat_run(chars: &[char], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut units = 0usize;
+    while pos < chars.len() {
+        if pos + 2 < chars.len()
+            && chars[pos] == 'う'
+            && chars[pos + 1] == 'う'
+            && chars[pos + 2] == 'ん'
+        {
+            pos += 3;
+            units += 1;
+        } else if pos + 1 < chars.len() && chars[pos] == 'う' && chars[pos + 1] == 'ん' {
+            pos += 2;
+            units += 1;
+        } else {
+            break;
+        }
+    }
+    (units >= 3).then_some(pos)
+}
+
+pub(crate) fn is_ja_pure_filler(text: &str) -> bool {
+    let core: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '。' | '、' | '！' | '？' | '…' | '・' | '～' | '〜' | '.' | ',' | '!' | '?'
+                )
+        })
+        .collect();
+    if core.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = core.chars().collect();
+    if chars.iter().all(|c| matches!(c, 'あ' | 'ぁ' | 'ア' | 'ァ' | 'ー' | 'っ' | 'ッ'))
+        && chars.iter().any(|c| matches!(c, 'あ' | 'ぁ' | 'ア' | 'ァ'))
+    {
+        return true;
+    }
+    if chars.iter().all(|c| matches!(c, 'う' | 'ぅ' | 'ウ' | 'ゥ' | 'ん' | 'ン' | 'ー' | 'っ' | 'ッ'))
+        && chars.iter().any(|c| matches!(c, 'う' | 'ぅ' | 'ウ' | 'ゥ' | 'ん' | 'ン'))
+    {
+        return true;
+    }
+    if chars.len() >= 2
+        && chars.iter().all(|c| matches!(c, 'ふ' | 'フ' | 'ー'))
+        && chars.iter().any(|c| matches!(c, 'ふ' | 'フ'))
+    {
+        return true;
+    }
+    matches!(
+        core.as_str(),
+        "はあ" | "はぁ" | "はあっ" | "はあー" | "はぁー" | "あは" | "あはは"
+    )
 }
 
 pub(super) fn is_case_particle_before_predicate(left: &str, right: &str) -> bool {

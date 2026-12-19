@@ -27,6 +27,8 @@ pub struct LocalEngineProvider {
 
     clean_mode: bool,
 
+    cohere_native_timestamps: bool,
+
     /// 每个对齐器各自的目录：打轴用哪个由计划给，文稿对齐固定 CTC。
     aligner_dirs: BTreeMap<ModelId, PathBuf>,
 
@@ -64,11 +66,15 @@ impl LocalEngineProvider {
             crate::plan::TRANSCRIPT_ALIGNER,
             settings.transcript_aligner_dir(),
         );
+        let selected_asr = settings.selected_asr_id();
         Ok(Self {
             asr_model_dir: settings.asr_model_dir.clone(),
-            asr: settings.selected_asr_id(),
-            clean_mode: settings.clean_mode_of(settings.selected_asr_id())
-                && settings.asr_supports_clean_mode(),
+            asr: selected_asr,
+            clean_mode: settings.clean_mode_of(selected_asr) && settings.asr_supports_clean_mode(),
+            cohere_native_timestamps: matches!(
+                settings.asr_timing_of(selected_asr),
+                crate::settings::AsrTiming::Builtin
+            ),
             aligner_dirs,
             rough_model_dir: settings.resolved_sensevoice_model_dir(),
             resolved: Cell::new(resolved),
@@ -205,12 +211,16 @@ impl EngineProvider for LocalEngineProvider {
                         Box::new(engine) as Box<dyn AsrEngine>
                     })
                 }
-                AdapterKind::CohereTranscribe => {
-                    CohereAsrAdapter::load(dir, backend, self.clean_mode).map(|engine| {
-                        trace_log(format!("asr device={}", engine.device_description()));
-                        Box::new(engine) as Box<dyn AsrEngine>
-                    })
-                }
+                AdapterKind::CohereTranscribe => CohereAsrAdapter::load(
+                    dir,
+                    backend,
+                    self.clean_mode,
+                    self.cohere_native_timestamps,
+                )
+                .map(|engine| {
+                    trace_log(format!("asr device={}", engine.device_description()));
+                    Box::new(engine) as Box<dyn AsrEngine>
+                }),
                 AdapterKind::QwenAligner
                 | AdapterKind::CtcAligner
                 | AdapterKind::SenseVoiceRough => Err(EngineError::new(
