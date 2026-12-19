@@ -1100,15 +1100,61 @@ pub(crate) fn collapse_ja_filler_runs_text(text: &str) -> String {
         }
     }
     let c2: Vec<char> = step1.chars().collect();
-    let mut out = String::with_capacity(step1.len());
+    let mut step2 = String::with_capacity(step1.len());
     let mut j = 0usize;
     while j < c2.len() {
         if let Some(end) = scan_un_repeat_run(&c2, j) {
-            out.push_str("うんうん");
+            step2.push_str("うんうん");
             j = end;
         } else {
-            out.push(c2[j]);
+            step2.push(c2[j]);
             j += 1;
+        }
+    }
+    collapse_repeated_phrases(&step2)
+}
+
+fn collapse_repeated_phrases(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 6 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut matched: Option<(usize, usize)> = None;
+        for unit_len in 2..=6 {
+            if i + unit_len * 3 > chars.len() {
+                continue;
+            }
+            let unit = &chars[i..i + unit_len];
+            if unit.iter().all(|&c| c == unit[0])
+                || unit.iter().any(|c| c.is_ascii_digit())
+                || unit.iter().all(|c| c.is_whitespace())
+            {
+                continue;
+            }
+            let mut reps = 1usize;
+            while i + (reps + 1) * unit_len <= chars.len()
+                && &chars[i + reps * unit_len..i + (reps + 1) * unit_len] == unit
+            {
+                reps += 1;
+            }
+            if reps >= 3 {
+                matched = Some((unit_len, reps));
+                break;
+            }
+        }
+        if let Some((unit_len, reps)) = matched {
+            for _ in 0..2 {
+                for &ch in &chars[i..i + unit_len] {
+                    out.push(ch);
+                }
+            }
+            i += unit_len * reps;
+        } else {
+            out.push(chars[i]);
+            i += 1;
         }
     }
     out

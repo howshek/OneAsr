@@ -99,6 +99,9 @@ pub struct TuningConfig {
 
     #[serde(default)]
     pub sat_ignore_asr_punct: bool,
+
+    #[serde(default)]
+    pub simple_neural_ja: bool,
 }
 
 fn default_vad_speech_threshold() -> f32 {
@@ -187,6 +190,7 @@ impl Default for TuningConfig {
             sat_threshold: default_sat_threshold(),
             sat_pure_mode: default_sat_pure_mode(),
             sat_ignore_asr_punct: false,
+            simple_neural_ja: false,
         }
     }
 }

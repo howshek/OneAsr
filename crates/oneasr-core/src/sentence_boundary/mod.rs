@@ -13,6 +13,7 @@ mod profile;
 mod punkt_map;
 mod sat;
 mod semantic;
+mod simple_ja;
 mod subtitle_layout;
 #[cfg(test)]
 mod tests;
@@ -153,6 +154,10 @@ pub fn build_source_sentences_from_words_with_tuning(
     let mut normalized_words = normalize_for_grouping(&request);
     if normalized_words.is_empty() {
         return Err("words is empty".to_string());
+    }
+
+    if crate::lang::to_lang_key(&request.source_lang) == "ja" && tuning.simple_neural_ja {
+        return simple_ja::build_simple_neural_ja_sentences(request, normalized_words, tuning);
     }
 
     let vad_index = vad_align::SpeechSegmentIndex::new(request.vad_speech_segments.clone());

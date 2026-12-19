@@ -159,7 +159,7 @@ struct SatWeights {
     classifier_b: f32,
 }
 
-pub(super) struct SatModel {
+pub(super) pub(super) struct SatModel {
     tokenizer: Tokenizer,
     weights: SatWeights,
 }
@@ -527,7 +527,7 @@ impl SatModel {
         Ok(Self { tokenizer, weights })
     }
 
-    fn predict_end_byte_probs(&self, text: &str) -> Result<HashMap<usize, f32>, String> {
+    pub(super) fn predict_end_byte_probs(&self, text: &str) -> Result<HashMap<usize, f32>, String> {
         let encoding = self
             .tokenizer
             .encode(text, false)
@@ -584,15 +584,19 @@ fn cached_sat_model(model_dir: &Path) -> Option<Arc<SatModel>> {
     out
 }
 
-pub(super) fn is_sat_available(tuning: &TuningConfig) -> bool {
+pub(super) fn load_cached_sat_model(tuning: &TuningConfig) -> Option<Arc<SatModel>> {
     if !tuning.use_sat {
-        return false;
+        return None;
     }
     let dir_str = tuning.sat_model_dir.trim();
     if dir_str.is_empty() {
-        return false;
+        return None;
     }
-    cached_sat_model(Path::new(dir_str)).is_some()
+    cached_sat_model(Path::new(dir_str))
+}
+
+pub(super) fn is_sat_available(tuning: &TuningConfig) -> bool {
+    load_cached_sat_model(tuning).is_some()
 }
 
 #[derive(Default)]
