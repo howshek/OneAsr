@@ -711,12 +711,12 @@ fn resolve_guarded_split(
             return None;
         }
 
-        let right_bound = is_line_start_bound_particle(right) && !is_split_hai(right, next2);
-        if right_bound {
-            if is_shiftable_final_particle(right) {
-                idx += 1;
-                continue;
-            }
+        if is_shiftable_final_particle(right) {
+            idx += 1;
+            continue;
+        }
+
+        if is_line_start_bound_particle(right) && !is_split_hai(right, next2) {
             return None;
         }
 
