@@ -910,11 +910,8 @@ impl<'a> Pipeline<'a> {
             TimingSource::Aligner(id) => self.stage_align_all(id, &conv, &vad, &asr, work)?,
         };
         if vad.vad_refine {
-            align.words = Self::refine_words_with(
-                align.words,
-                &vad.speech_segments,
-                &self.settings.tuning,
-            );
+            align.words =
+                Self::refine_words_with(align.words, &vad.speech_segments, &self.settings.tuning);
         }
         let t = std::time::Instant::now();
         let output = self.stage_export(

@@ -16,8 +16,9 @@ use crate::sentence_boundary::WordTokenDto;
 use crate::settings::TuningConfig;
 
 use super::boundary_rules::{
-    is_closing_punctuation, is_japanese_lexical_bind, is_line_start_bound_particle,
-    is_numeric_continuation, is_opening_punctuation, is_split_hai, strip_token,
+    is_closing_punctuation, is_ja_honorific_prefix_bind, is_ja_name_suffix_bind,
+    is_line_start_bound_particle, is_numeric_continuation, is_opening_punctuation, is_split_hai,
+    strip_token,
 };
 use super::types::SplitReason;
 use super::util::spacing_pieces;
@@ -350,7 +351,9 @@ impl SatModel {
             .map_err(|e| format!("failed to parse {}: {e}", config_path.display()))?;
 
         if config.num_attention_heads == 0
-            || !config.hidden_size.is_multiple_of(config.num_attention_heads)
+            || !config
+                .hidden_size
+                .is_multiple_of(config.num_attention_heads)
         {
             return Err(format!(
                 "invalid SaT head config: hidden_size={} num_attention_heads={}",
@@ -449,7 +452,9 @@ impl SatModel {
 
             let cls_w_2d = load_2d(&st, "classifier.weight")?;
             let cls_b_1d = load_1d(&st, "classifier.bias")?;
-            if cls_w_2d.nrows() == 0 || cls_w_2d.ncols() != config.hidden_size || cls_b_1d.is_empty()
+            if cls_w_2d.nrows() == 0
+                || cls_w_2d.ncols() != config.hidden_size
+                || cls_b_1d.is_empty()
             {
                 return Err("invalid classifier head shape".to_string());
             }
@@ -715,12 +720,22 @@ fn resolve_guarded_split(
             return None;
         }
 
-        if is_japanese_lexical_bind(left, right) {
+        if is_ja_honorific_prefix_bind(left, right)
+            || is_ja_name_suffix_bind(left, right)
+            || is_split_hai(left, right)
+            || starts_with_ja_orthographic_tail(right)
+        {
             return None;
         }
         return Some(idx);
     }
     None
+}
+
+fn starts_with_ja_orthographic_tail(token: &str) -> bool {
+    const JA_ORTHO_TAILS: &str = "ーｰぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ";
+    let r = strip_token(token);
+    r.chars().next().is_some_and(|c| JA_ORTHO_TAILS.contains(c))
 }
 
 fn is_shiftable_final_particle(token: &str) -> bool {
@@ -832,8 +847,7 @@ fn erff_approx(x: f32) -> f32 {
     let t = 1.0 / (1.0 + 0.3275911 * ax);
     let poly = t
         * (0.254829592
-            + t * (-0.284496736
-                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
     let y = 1.0 - poly * (-ax * ax).exp();
     (sign * y) as f32
 }
@@ -944,10 +958,7 @@ mod tests {
     #[test]
     fn sliding_window_covers_long_sequences() {
         assert_eq!(compute_windows(10, 510, 256), vec![(0, 10)]);
-        assert_eq!(
-            compute_windows(700, 510, 256),
-            vec![(0, 510), (256, 700)]
-        );
+        assert_eq!(compute_windows(700, 510, 256), vec![(0, 510), (256, 700)]);
         assert_eq!(
             compute_windows(1000, 510, 256),
             vec![(0, 510), (256, 766), (512, 1000)]
@@ -1021,10 +1032,7 @@ mod tests {
             .map(WordTokenDto::untimed)
             .collect();
         let (text, ranges) = join_words_with_byte_ranges(&words);
-        assert_eq!(
-            text,
-            join_words(words.iter().map(|w| w.word.as_str()))
-        );
+        assert_eq!(text, join_words(words.iter().map(|w| w.word.as_str())));
         assert_eq!(ranges.len(), words.len());
         for (w, r) in words.iter().zip(ranges.iter()) {
             let (s, e) = r.unwrap();

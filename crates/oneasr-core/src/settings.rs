@@ -241,12 +241,8 @@ impl TuningConfig {
             0.5,
             30.0,
         );
-        self.merge_budget_sec = clamp_f64_or(
-            self.merge_budget_sec,
-            MERGE_BUDGET_DEFAULT_SEC,
-            2.0,
-            30.0,
-        );
+        self.merge_budget_sec =
+            clamp_f64_or(self.merge_budget_sec, MERGE_BUDGET_DEFAULT_SEC, 2.0, 30.0);
         self.min_cue_duration_ms = self.min_cue_duration_ms.min(5000);
         self.sat_model_dir = self.sat_model_dir.trim().to_string();
         self.sat_threshold = clamp_f32_or(self.sat_threshold, SAT_THRESHOLD_DEFAULT, 0.01, 0.99);

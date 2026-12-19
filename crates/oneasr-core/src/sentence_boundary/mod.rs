@@ -161,8 +161,7 @@ pub fn build_source_sentences_from_words_with_tuning(
     }
     if tuning.use_sat && !tuning.sat_model_dir.trim().is_empty() {
         let initial_spans = split_points_to_spans(normalized_words.len(), &hard_split_points);
-        let sat_splits =
-            sat::sat_split_points_for_spans(&normalized_words, &initial_spans, tuning);
+        let sat_splits = sat::sat_split_points_for_spans(&normalized_words, &initial_spans, tuning);
         if !sat_splits.is_empty() {
             hard_split_points.extend(sat_splits);
             hard_split_points.sort_by_key(|(index, _)| *index);
