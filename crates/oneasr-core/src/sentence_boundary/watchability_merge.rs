@@ -173,7 +173,10 @@ fn can_merge(
             profile.length_grace_units(),
         );
     }
-    if is_japanese_lexical_bind(last_word, first_right) {
+    let budoux_glued = tuning.use_budoux_ja
+        && !filler_edge
+        && super::budoux::is_ja_budoux_glued(last_word, first_right);
+    if is_japanese_lexical_bind(last_word, first_right) || budoux_glued {
         if gap > lexical_gap_cap {
             return false;
         }

@@ -37,9 +37,30 @@ impl JiebaAdvisor {
     }
 }
 
+pub(super) struct BudouxAdvisor {
+    boundaries: HashSet<usize>,
+}
+
+impl BudouxAdvisor {
+    fn new(span_text: &str) -> Self {
+        Self {
+            boundaries: super::budoux::ja_boundaries(span_text),
+        }
+    }
+
+    fn is_word_boundary(&self, byte_offset: usize) -> Option<bool> {
+        if self.boundaries.contains(&byte_offset) {
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+}
+
 pub(super) enum Advisor {
     Default(DefaultAdvisor),
     Jieba(JiebaAdvisor),
+    Budoux(BudouxAdvisor),
 }
 
 impl Advisor {
@@ -48,6 +69,7 @@ impl Advisor {
         match self {
             Advisor::Default(a) => a.is_word_boundary(byte_offset),
             Advisor::Jieba(a) => a.is_word_boundary(byte_offset),
+            Advisor::Budoux(a) => a.is_word_boundary(byte_offset),
         }
     }
 }
@@ -87,9 +109,15 @@ pub(super) trait LanguageProfile {
 }
 
 pub(super) fn profile_for_lang(lang: &str) -> Box<dyn LanguageProfile> {
+    profile_for_lang_with(lang, false)
+}
+
+pub(super) fn profile_for_lang_with(lang: &str, use_budoux_ja: bool) -> Box<dyn LanguageProfile> {
     match language_key(lang).as_str() {
         "zh" | "yue" => Box::new(ChineseProfile),
-        "ja" => Box::new(JapaneseProfile),
+        "ja" => Box::new(JapaneseProfile {
+            use_budoux: use_budoux_ja,
+        }),
         "ko" => Box::new(KoreanProfile),
         "en" => Box::new(EnglishProfile),
         "fr" => Box::new(FrenchProfile),
@@ -593,7 +621,9 @@ impl LanguageProfile for ChineseProfile {
     }
 }
 
-struct JapaneseProfile;
+struct JapaneseProfile {
+    use_budoux: bool,
+}
 
 const JAPANESE_CONNECTORS: &[&str] = &[
     "しかし",
@@ -637,8 +667,12 @@ impl LanguageProfile for JapaneseProfile {
     fn connectors(&self) -> &'static [&'static str] {
         JAPANESE_CONNECTORS
     }
-    fn word_boundary_advisor(&self, _: &str) -> Advisor {
-        Advisor::Default(DefaultAdvisor)
+    fn word_boundary_advisor(&self, span_text: &str) -> Advisor {
+        if self.use_budoux {
+            Advisor::Budoux(BudouxAdvisor::new(span_text))
+        } else {
+            Advisor::Default(DefaultAdvisor)
+        }
     }
     fn token_units(&self, token: &str) -> f64 {
         cjk_token_units(token)
@@ -1078,10 +1112,20 @@ mod tests {
 
     #[test]
     fn japanese_korean_are_char_based() {
-        assert!(JapaneseProfile.is_char_based());
+        let ja_default = JapaneseProfile { use_budoux: false };
+        let ja_budoux = JapaneseProfile { use_budoux: true };
+        assert!(ja_default.is_char_based());
         assert!(KoreanProfile.is_char_based());
-        assert!(!JapaneseProfile.connectors().is_empty());
+        assert!(!ja_default.connectors().is_empty());
         assert!(!KoreanProfile.connectors().is_empty());
+        assert!(matches!(
+            ja_default.word_boundary_advisor("お母さん"),
+            Advisor::Default(_)
+        ));
+        assert!(matches!(
+            ja_budoux.word_boundary_advisor("お母さん"),
+            Advisor::Budoux(_)
+        ));
     }
 
     #[test]

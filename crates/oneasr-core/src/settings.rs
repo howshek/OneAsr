@@ -80,6 +80,9 @@ pub struct TuningConfig {
 
     #[serde(default)]
     pub drop_pure_filler_cues: bool,
+
+    #[serde(default = "default_use_budoux_ja")]
+    pub use_budoux_ja: bool,
 }
 
 fn default_vad_speech_threshold() -> f32 {
@@ -130,6 +133,10 @@ fn default_collapse_ja_filler_runs() -> bool {
     true
 }
 
+fn default_use_budoux_ja() -> bool {
+    true
+}
+
 impl Default for TuningConfig {
     fn default() -> Self {
         Self {
@@ -146,6 +153,7 @@ impl Default for TuningConfig {
             min_cue_duration_ms: default_min_cue_duration_ms(),
             collapse_ja_filler_runs: default_collapse_ja_filler_runs(),
             drop_pure_filler_cues: false,
+            use_budoux_ja: default_use_budoux_ja(),
         }
     }
 }

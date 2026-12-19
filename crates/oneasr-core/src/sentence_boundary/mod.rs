@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 mod assembly;
 mod boundary_rules;
+mod budoux;
 mod digit_glue;
 mod line_break;
 mod preset;
@@ -69,10 +70,12 @@ fn vad_gap_split_points_with(
                 let left = pair[0].word.as_str();
                 let right = pair[1].word.as_str();
                 let next2 = words.get(i + 2).map(|w| w.word.as_str()).unwrap_or("");
+                let budoux_glued = tuning.use_budoux_ja && budoux::is_ja_budoux_glued(left, right);
                 let lexical_bound = !has_break_terminal_punctuation(left)
                     && !boundary_rules::is_ja_pure_filler(left)
                     && !boundary_rules::is_ja_pure_filler(right)
-                    && (boundary_rules::is_japanese_lexical_bind(left, right)
+                    && (budoux_glued
+                        || boundary_rules::is_japanese_lexical_bind(left, right)
                         || (boundary_rules::is_line_start_bound_particle(right)
                             && !boundary_rules::is_split_hai(right, next2)));
                 if lexical_bound {
@@ -110,7 +113,11 @@ fn normalize_for_grouping(request: &SentenceBoundaryRequest) -> Vec<WordTokenDto
 pub fn build_source_sentences_from_words(
     request: SentenceBoundaryRequest,
 ) -> Result<SourceSentenceStep2, String> {
-    build_source_sentences_from_words_with_tuning(request, &TuningConfig::default())
+    let default_tuning = TuningConfig {
+        use_budoux_ja: false,
+        ..TuningConfig::default()
+    };
+    build_source_sentences_from_words_with_tuning(request, &default_tuning)
 }
 
 pub fn build_source_sentences_from_words_with_tuning(
@@ -127,7 +134,7 @@ pub fn build_source_sentences_from_words_with_tuning(
     }
 
     let vad_index = vad_align::SpeechSegmentIndex::new(request.vad_speech_segments.clone());
-    let profile = profile::profile_for_lang(&request.source_lang);
+    let profile = profile::profile_for_lang_with(&request.source_lang, tuning.use_budoux_ja);
     let preset = subtitle_length_preset_from_id(&request.subtitle_length_preset);
 
     let micro_chunks = build_micro_chunks(&normalized_words, &vad_index);
