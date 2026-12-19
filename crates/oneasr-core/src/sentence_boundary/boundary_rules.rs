@@ -909,6 +909,9 @@ pub(super) fn is_japanese_spoken_end(prev: &str, left: &str, right: &str, right2
     if is_line_start_bound_particle(right) && !is_split_hai(right, right2) {
         return false;
     }
+    if matches!(strip_token(prev), "なんだ" | "何だ") && strip_token(left) == "か" {
+        return false;
+    }
     if is_split_copula_ta(prev, left) {
         return true;
     }

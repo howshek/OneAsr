@@ -11,6 +11,7 @@ mod line_break;
 mod preset;
 mod profile;
 mod punkt_map;
+mod sat;
 mod semantic;
 mod subtitle_layout;
 #[cfg(test)]
@@ -123,6 +124,7 @@ pub fn build_source_sentences_from_words(
 ) -> Result<SourceSentenceStep2, String> {
     let default_tuning = TuningConfig {
         use_budoux_ja: false,
+        use_sat: false,
         ..TuningConfig::default()
     };
     build_source_sentences_from_words_with_tuning(request, &default_tuning)
@@ -156,6 +158,16 @@ pub fn build_source_sentences_from_words_with_tuning(
         hard_split_points.extend(vad_gap_split_points_with(&normalized_words, tuning));
         hard_split_points.sort_by_key(|(index, _)| *index);
         hard_split_points.dedup_by_key(|(index, _)| *index);
+    }
+    if tuning.use_sat && !tuning.sat_model_dir.trim().is_empty() {
+        let initial_spans = split_points_to_spans(normalized_words.len(), &hard_split_points);
+        let sat_splits =
+            sat::sat_split_points_for_spans(&normalized_words, &initial_spans, tuning);
+        if !sat_splits.is_empty() {
+            hard_split_points.extend(sat_splits);
+            hard_split_points.sort_by_key(|(index, _)| *index);
+            hard_split_points.dedup_by_key(|(index, _)| *index);
+        }
     }
     let hard_indices: std::collections::HashSet<usize> =
         hard_split_points.iter().map(|(index, _)| *index).collect();

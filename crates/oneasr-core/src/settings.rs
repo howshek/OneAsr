@@ -39,6 +39,7 @@ pub const VAD_GAP_LEXICAL_EXEMPT_DEFAULT_SEC: f64 = 5.0;
 pub const LEXICAL_BIND_MERGE_GAP_DEFAULT_SEC: f64 = 4.5;
 pub const MERGE_BUDGET_DEFAULT_SEC: f64 = 6.0;
 pub const MIN_CUE_DURATION_DEFAULT_MS: u64 = 600;
+pub const SAT_THRESHOLD_DEFAULT: f32 = 0.25;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuningConfig {
@@ -83,6 +84,15 @@ pub struct TuningConfig {
 
     #[serde(default = "default_use_budoux_ja")]
     pub use_budoux_ja: bool,
+
+    #[serde(default = "default_use_sat")]
+    pub use_sat: bool,
+
+    #[serde(default)]
+    pub sat_model_dir: String,
+
+    #[serde(default = "default_sat_threshold")]
+    pub sat_threshold: f32,
 }
 
 fn default_vad_speech_threshold() -> f32 {
@@ -137,6 +147,14 @@ fn default_use_budoux_ja() -> bool {
     true
 }
 
+fn default_use_sat() -> bool {
+    true
+}
+
+fn default_sat_threshold() -> f32 {
+    SAT_THRESHOLD_DEFAULT
+}
+
 impl Default for TuningConfig {
     fn default() -> Self {
         Self {
@@ -154,6 +172,9 @@ impl Default for TuningConfig {
             collapse_ja_filler_runs: default_collapse_ja_filler_runs(),
             drop_pure_filler_cues: false,
             use_budoux_ja: default_use_budoux_ja(),
+            use_sat: default_use_sat(),
+            sat_model_dir: String::new(),
+            sat_threshold: default_sat_threshold(),
         }
     }
 }
@@ -227,6 +248,8 @@ impl TuningConfig {
             30.0,
         );
         self.min_cue_duration_ms = self.min_cue_duration_ms.min(5000);
+        self.sat_model_dir = self.sat_model_dir.trim().to_string();
+        self.sat_threshold = clamp_f32_or(self.sat_threshold, SAT_THRESHOLD_DEFAULT, 0.01, 0.99);
     }
 }
 

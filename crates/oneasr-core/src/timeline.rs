@@ -232,6 +232,7 @@ pub fn render(timeline: &Timeline, opts: &RenderOptions) -> Result<Rendered, Str
         collapse_ja_filler_runs: false,
         drop_pure_filler_cues: false,
         use_budoux_ja: false,
+        use_sat: false,
         ..TuningConfig::default()
     };
     render_internal(timeline, opts, &default_tuning, false)

@@ -12,6 +12,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 rayon = "1.10"
+half = "2"
+memmap2 = "0.9"
+ndarray = "0.16"
+safetensors = "0.4"
+tokenizers = { version = "0.22", features = ["onig"] }
 jieba-rs = "0.10"
 hound = "3.5"
 sha2 = "0.10"
