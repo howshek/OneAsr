@@ -628,7 +628,10 @@ fn is_ja_orthographic_tail_char(c: char) -> bool {
 fn is_line_start_forbidden_char(c: char) -> bool {
     is_closing_punctuation(c)
         || is_ja_orthographic_tail_char(c)
-        || matches!(c, '。' | '、' | '，' | '？' | '！' | '?' | '!' | ',' | '.' | '…' | '・')
+        || matches!(
+            c,
+            '。' | '、' | '，' | '？' | '！' | '?' | '!' | ',' | '.' | '…' | '・'
+        )
 }
 
 fn is_protected_compound_boundary(left: char, right: char) -> bool {
@@ -711,8 +714,14 @@ mod tests {
         let chars = build_char_timings(&words);
         let chunks = split_pause_chunks(&chars, 1.4);
         assert_eq!(chunks.len(), 2);
-        let first: String = chars[chunks[0].0..chunks[0].1].iter().map(|c| c.ch).collect();
-        let second: String = chars[chunks[1].0..chunks[1].1].iter().map(|c| c.ch).collect();
+        let first: String = chars[chunks[0].0..chunks[0].1]
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        let second: String = chars[chunks[1].0..chunks[1].1]
+            .iter()
+            .map(|c| c.ch)
+            .collect();
         assert_eq!(first, "佐治と申します");
         assert_eq!(second, "ねえお父さん");
     }
