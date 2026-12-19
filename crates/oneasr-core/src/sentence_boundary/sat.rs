@@ -742,7 +742,10 @@ fn map_end_probs_to_span_result(
             } else {
                 threshold
             };
-            let next_word = words.get(global_i + 1).map(|w| w.word.as_str()).unwrap_or("");
+            let next_word = words
+                .get(global_i + 1)
+                .map(|w| w.word.as_str())
+                .unwrap_or("");
             let mut cuts = Vec::new();
             let mut last_cut = 0usize;
             for byte_pos in (w_start + 1)..w_end {
