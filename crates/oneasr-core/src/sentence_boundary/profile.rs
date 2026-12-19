@@ -106,17 +106,32 @@ pub(super) trait LanguageProfile {
     fn force_unit_ceiling(&self, limit: f64) -> f64 {
         limit
     }
+
+    fn use_ja_spoken_rules(&self) -> bool {
+        true
+    }
+
+    fn ignore_terminal_punctuation_hard_split(&self) -> bool {
+        false
+    }
 }
 
 pub(super) fn profile_for_lang(lang: &str) -> Box<dyn LanguageProfile> {
-    profile_for_lang_with(lang, false)
+    profile_for_lang_with(lang, false, false, false)
 }
 
-pub(super) fn profile_for_lang_with(lang: &str, use_budoux_ja: bool) -> Box<dyn LanguageProfile> {
+pub(super) fn profile_for_lang_with(
+    lang: &str,
+    use_budoux_ja: bool,
+    sat_pure_ja: bool,
+    sat_ignore_asr_punct: bool,
+) -> Box<dyn LanguageProfile> {
     match language_key(lang).as_str() {
         "zh" | "yue" => Box::new(ChineseProfile),
         "ja" => Box::new(JapaneseProfile {
             use_budoux: use_budoux_ja,
+            use_spoken_rules: !sat_pure_ja,
+            ignore_terminal_punct: sat_pure_ja && sat_ignore_asr_punct,
         }),
         "ko" => Box::new(KoreanProfile),
         "en" => Box::new(EnglishProfile),
@@ -623,6 +638,8 @@ impl LanguageProfile for ChineseProfile {
 
 struct JapaneseProfile {
     use_budoux: bool,
+    use_spoken_rules: bool,
+    ignore_terminal_punct: bool,
 }
 
 const JAPANESE_CONNECTORS: &[&str] = &[
@@ -692,6 +709,12 @@ impl LanguageProfile for JapaneseProfile {
     }
     fn length_grace_units(&self) -> f64 {
         6.0
+    }
+    fn use_ja_spoken_rules(&self) -> bool {
+        self.use_spoken_rules
+    }
+    fn ignore_terminal_punctuation_hard_split(&self) -> bool {
+        self.ignore_terminal_punct
     }
 }
 

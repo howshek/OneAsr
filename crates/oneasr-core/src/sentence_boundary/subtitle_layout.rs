@@ -79,7 +79,7 @@ fn boundary_base_cost(
         return TERMINAL_COST;
     }
 
-    if spoken_end_at(words, i) {
+    if spoken_end_at(words, i, profile) {
         return TERMINAL_COST;
     }
 
@@ -180,7 +180,7 @@ fn is_quality_cut_boundary(
     {
         return true;
     }
-    if spoken_end_at(words, i) {
+    if spoken_end_at(words, i, profile) {
         return true;
     }
     if ends_with_soft_punctuation(&left.word) {
@@ -374,7 +374,7 @@ fn is_force_preferred_cut(
     {
         return true;
     }
-    if spoken_end_at(words, i) {
+    if spoken_end_at(words, i, profile) {
         return true;
     }
 
@@ -909,7 +909,10 @@ fn peek_word(words: &[WordTokenDto], index: usize) -> &str {
     words.get(index).map(|w| w.word.as_str()).unwrap_or("")
 }
 
-fn spoken_end_at(words: &[WordTokenDto], i: usize) -> bool {
+fn spoken_end_at(words: &[WordTokenDto], i: usize, profile: &dyn LanguageProfile) -> bool {
+    if !profile.use_ja_spoken_rules() {
+        return false;
+    }
     let Some(left) = words.get(i) else {
         return false;
     };
@@ -937,7 +940,7 @@ fn should_keep_short_cut(
         return false;
     };
     let next2 = peek_word(words, right_idx + 1);
-    if spoken_end_at(words, left_idx) {
+    if spoken_end_at(words, left_idx, profile) {
         return true;
     }
     if is_split_connector_pair(&right.word, next2, profile.connectors()) {

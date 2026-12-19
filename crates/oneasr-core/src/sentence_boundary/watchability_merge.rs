@@ -196,10 +196,13 @@ fn can_merge(
     } else {
         words[left.end - 1].word.as_str()
     };
-    if is_japanese_spoken_end(prev, last_word, first_right, next2) {
+    if profile.use_ja_spoken_rules()
+        && is_japanese_spoken_end(prev, last_word, first_right, next2)
+    {
         return false;
     }
     if profile.key() == "ja"
+        && profile.use_ja_spoken_rules()
         && (is_ja_turn_start_after(last_word, first_right, next2)
             || (is_connector_like(first_right, profile.connectors())
                 && !is_connector_like(last_word, profile.connectors())))

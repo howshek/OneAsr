@@ -47,7 +47,7 @@ pub(crate) use util::is_no_space_script;
 
 #[cfg(test)]
 fn vad_gap_split_points(words: &[WordTokenDto]) -> Vec<(usize, SplitReason)> {
-    vad_gap_split_points_with(words, &TuningConfig::default())
+    vad_gap_split_points_with(words, &TuningConfig::default(), true)
 }
 
 /// 精修开时在词间大停顿处产生硬切点（切在左词之后）。
@@ -56,6 +56,7 @@ fn vad_gap_split_points(words: &[WordTokenDto]) -> Vec<(usize, SplitReason)> {
 fn vad_gap_split_points_with(
     words: &[WordTokenDto],
     tuning: &TuningConfig,
+    use_ja_spoken_rules: bool,
 ) -> Vec<(usize, SplitReason)> {
     let split_sec = tuning.vad_refine_gap_split_sec;
     let exempt_sec = tuning.vad_gap_lexical_exempt_sec;
@@ -77,8 +78,9 @@ fn vad_gap_split_points_with(
                 let right = pair[1].word.as_str();
                 let next2 = words.get(i + 2).map(|w| w.word.as_str()).unwrap_or("");
                 let budoux_glued = tuning.use_budoux_ja
-                    && !boundary_rules::is_japanese_spoken_end(prev, left, right, next2)
-                    && !boundary_rules::is_ja_turn_start_after(left, right, next2)
+                    && (!use_ja_spoken_rules
+                        || (!boundary_rules::is_japanese_spoken_end(prev, left, right, next2)
+                            && !boundary_rules::is_ja_turn_start_after(left, right, next2)))
                     && budoux::is_ja_budoux_glued(left, right);
                 let lexical_bound = !has_break_terminal_punctuation(left)
                     && !boundary_rules::is_ja_pure_filler(left)
@@ -144,7 +146,15 @@ pub fn build_source_sentences_from_words_with_tuning(
     }
 
     let vad_index = vad_align::SpeechSegmentIndex::new(request.vad_speech_segments.clone());
-    let profile = profile::profile_for_lang_with(&request.source_lang, tuning.use_budoux_ja);
+    let sat_active = sat::is_sat_available(tuning);
+    let sat_pure_ja = sat_active && tuning.sat_pure_mode;
+    let sat_ignore_punct = sat_pure_ja && tuning.sat_ignore_asr_punct;
+    let profile = profile::profile_for_lang_with(
+        &request.source_lang,
+        tuning.use_budoux_ja,
+        sat_pure_ja,
+        sat_ignore_punct,
+    );
     let preset = subtitle_length_preset_from_id(&request.subtitle_length_preset);
 
     let micro_chunks = build_micro_chunks(&normalized_words, &vad_index);
@@ -155,13 +165,24 @@ pub fn build_source_sentences_from_words_with_tuning(
     let mut hard_split_points =
         build_split_points_from_hard_boundaries(&normalized_words[..], &*profile);
     if request.vad_refine {
-        hard_split_points.extend(vad_gap_split_points_with(&normalized_words, tuning));
+        hard_split_points.extend(vad_gap_split_points_with(
+            &normalized_words,
+            tuning,
+            profile.use_ja_spoken_rules(),
+        ));
         hard_split_points.sort_by_key(|(index, _)| *index);
         hard_split_points.dedup_by_key(|(index, _)| *index);
     }
-    if tuning.use_sat && !tuning.sat_model_dir.trim().is_empty() {
+    if sat_active {
         let initial_spans = split_points_to_spans(normalized_words.len(), &hard_split_points);
-        let sat_splits = sat::sat_split_points_for_spans(&normalized_words, &initial_spans, tuning);
+        let limit = profile.source_limit(preset) as usize;
+        let soft_max_chars = profile.is_char_based().then_some(limit);
+        let sat_splits = sat::sat_split_points_for_spans(
+            &normalized_words,
+            &initial_spans,
+            tuning,
+            soft_max_chars,
+        );
         if !sat_splits.is_empty() {
             hard_split_points.extend(sat_splits);
             hard_split_points.sort_by_key(|(index, _)| *index);

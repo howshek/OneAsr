@@ -93,6 +93,12 @@ pub struct TuningConfig {
 
     #[serde(default = "default_sat_threshold")]
     pub sat_threshold: f32,
+
+    #[serde(default = "default_sat_pure_mode")]
+    pub sat_pure_mode: bool,
+
+    #[serde(default)]
+    pub sat_ignore_asr_punct: bool,
 }
 
 fn default_vad_speech_threshold() -> f32 {
@@ -155,6 +161,10 @@ fn default_sat_threshold() -> f32 {
     SAT_THRESHOLD_DEFAULT
 }
 
+fn default_sat_pure_mode() -> bool {
+    true
+}
+
 impl Default for TuningConfig {
     fn default() -> Self {
         Self {
@@ -175,6 +185,8 @@ impl Default for TuningConfig {
             use_sat: default_use_sat(),
             sat_model_dir: String::new(),
             sat_threshold: default_sat_threshold(),
+            sat_pure_mode: default_sat_pure_mode(),
+            sat_ignore_asr_punct: false,
         }
     }
 }

@@ -204,23 +204,27 @@ fn build_split_points_with_rules<U: UnitText + ?Sized>(
 ) -> Vec<(usize, SplitReason)> {
     let mut out = Vec::<(usize, SplitReason)>::new();
     let abbrs = profile.abbreviations();
+    let use_ja_spoken = profile.use_ja_spoken_rules();
+    let use_punct = !profile.ignore_terminal_punctuation_hard_split();
     for index in 0..units.unit_count() {
         let here = units.unit(index).unwrap_or_default();
-        let punct_end = is_terminal_end(here, abbrs);
-        let spoken_end = units.unit(index + 1).is_some_and(|next| {
-            let next2 = units.unit(index + 2).unwrap_or_default();
-            let prev = if index == 0 {
-                ""
-            } else {
-                units.unit(index - 1).unwrap_or_default()
-            };
-            is_japanese_spoken_end(prev, here, next, next2)
-        });
+        let punct_end = use_punct && is_terminal_end(here, abbrs);
+        let spoken_end = use_ja_spoken
+            && units.unit(index + 1).is_some_and(|next| {
+                let next2 = units.unit(index + 2).unwrap_or_default();
+                let prev = if index == 0 {
+                    ""
+                } else {
+                    units.unit(index - 1).unwrap_or_default()
+                };
+                is_japanese_spoken_end(prev, here, next, next2)
+            });
 
-        let turn_before = units.unit(index + 1).is_some_and(|next| {
-            let next2 = units.unit(index + 2).unwrap_or_default();
-            is_ja_turn_start_after(here, next, next2)
-        });
+        let turn_before = use_ja_spoken
+            && units.unit(index + 1).is_some_and(|next| {
+                let next2 = units.unit(index + 2).unwrap_or_default();
+                is_ja_turn_start_after(here, next, next2)
+            });
         if !punct_end && !spoken_end && !turn_before {
             continue;
         }

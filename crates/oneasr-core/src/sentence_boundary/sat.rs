@@ -579,10 +579,22 @@ fn cached_sat_model(model_dir: &Path) -> Option<Arc<SatModel>> {
     out
 }
 
+pub(super) fn is_sat_available(tuning: &TuningConfig) -> bool {
+    if !tuning.use_sat {
+        return false;
+    }
+    let dir_str = tuning.sat_model_dir.trim();
+    if dir_str.is_empty() {
+        return false;
+    }
+    cached_sat_model(Path::new(dir_str)).is_some()
+}
+
 pub(super) fn sat_split_points_for_spans(
     words: &[WordTokenDto],
     semantic_spans: &[(usize, usize)],
     tuning: &TuningConfig,
+    soft_max_chars: Option<usize>,
 ) -> Vec<(usize, SplitReason)> {
     if !tuning.use_sat {
         return Vec::new();
@@ -610,7 +622,15 @@ pub(super) fn sat_split_points_for_spans(
             let Ok(end_probs) = model.predict_end_byte_probs(&span_text) else {
                 return Vec::new();
             };
-            map_end_probs_to_splits(words, span_start, span_end, &ranges, &end_probs, threshold)
+            map_end_probs_to_splits(
+                words,
+                span_start,
+                span_end,
+                &ranges,
+                &end_probs,
+                threshold,
+                soft_max_chars,
+            )
         })
         .collect();
 
@@ -655,8 +675,10 @@ fn map_end_probs_to_splits(
     ranges: &[Option<(usize, usize)>],
     end_probs: &HashMap<usize, f32>,
     threshold: f32,
+    soft_max_chars: Option<usize>,
 ) -> Vec<usize> {
     let span_len = span_end - span_start + 1;
+    let mut candidate_probs = HashMap::<usize, f32>::new();
     let mut out = Vec::new();
 
     for local_i in 0..span_len.saturating_sub(1) {
@@ -676,18 +698,102 @@ fn map_end_probs_to_splits(
                 max_prob = p;
             }
         }
-        if max_prob < threshold {
+        if max_prob <= 0.0 {
             continue;
         }
 
         let candidate = span_start + local_i;
-        if let Some(resolved) = resolve_guarded_split(words, candidate, span_end)
-            && out.last().copied() != Some(resolved)
-        {
-            out.push(resolved);
+        if let Some(resolved) = resolve_guarded_split(words, candidate, span_end) {
+            candidate_probs
+                .entry(resolved)
+                .and_modify(|prev| {
+                    if max_prob > *prev {
+                        *prev = max_prob;
+                    }
+                })
+                .or_insert(max_prob);
+            if max_prob >= threshold && out.last().copied() != Some(resolved) {
+                out.push(resolved);
+            }
         }
     }
+
+    if let Some(max_chars) = soft_max_chars
+        && max_chars > 0
+    {
+        let fallback_floor = (threshold * 0.35).max(0.05);
+        add_overlong_peak_splits(
+            words,
+            span_start,
+            span_end,
+            &candidate_probs,
+            max_chars,
+            fallback_floor,
+            &mut out,
+        );
+    }
+
+    out.sort_unstable();
+    out.dedup();
     out
+}
+
+fn count_non_ws_chars(words: &[WordTokenDto], start: usize, end: usize) -> usize {
+    words[start..=end]
+        .iter()
+        .map(|w| w.word.chars().filter(|c| !c.is_whitespace()).count())
+        .sum()
+}
+
+fn add_overlong_peak_splits(
+    words: &[WordTokenDto],
+    span_start: usize,
+    span_end: usize,
+    candidate_probs: &HashMap<usize, f32>,
+    max_chars: usize,
+    fallback_floor: f32,
+    splits: &mut Vec<usize>,
+) {
+    const MIN_SIDE_CHARS: usize = 4;
+
+    let mut queue = Vec::new();
+    let mut cursor = span_start;
+    splits.sort_unstable();
+    splits.dedup();
+    for &cut in splits.iter() {
+        if cut >= cursor && cut < span_end {
+            queue.push((cursor, cut));
+            cursor = cut + 1;
+        }
+    }
+    if cursor <= span_end {
+        queue.push((cursor, span_end));
+    }
+
+    while let Some((sub_start, sub_end)) = queue.pop() {
+        if sub_end <= sub_start || count_non_ws_chars(words, sub_start, sub_end) <= max_chars {
+            continue;
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for (&idx, &prob) in candidate_probs {
+            if idx < sub_start || idx >= sub_end || prob < fallback_floor {
+                continue;
+            }
+            if count_non_ws_chars(words, sub_start, idx) < MIN_SIDE_CHARS
+                || count_non_ws_chars(words, idx + 1, sub_end) < MIN_SIDE_CHARS
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, best_p)| prob > best_p) {
+                best = Some((idx, prob));
+            }
+        }
+        if let Some((best_idx, _)) = best {
+            splits.push(best_idx);
+            queue.push((sub_start, best_idx));
+            queue.push((best_idx + 1, sub_end));
+        }
+    }
 }
 
 fn resolve_guarded_split(
@@ -1066,8 +1172,74 @@ mod tests {
         // Fire after "な" (index 7), right before "っ" (index 8): must shift to after "っ" (index 8)!
         probs.insert(ranges[7].unwrap().1, 0.85);
 
-        let splits = map_end_probs_to_splits(&words, 0, words.len() - 1, &ranges, &probs, 0.25);
+        let splits = map_end_probs_to_splits(
+            &words,
+            0,
+            words.len() - 1,
+            &ranges,
+            &probs,
+            0.25,
+            Some(22),
+        );
         assert_eq!(splits, vec![1, 8]);
+    }
+
+    #[test]
+    fn overlong_span_splits_at_sat_subthreshold_peaks() {
+        let words: Vec<WordTokenDto> = [
+            "ちょっと",
+            "待ってろ",
+            "はい",
+            "もしもし",
+            "ああ",
+            "どうも",
+            "関根",
+            "部長",
+            "はい",
+            "おはようございます",
+        ]
+        .into_iter()
+        .map(WordTokenDto::untimed)
+        .collect();
+        let (_text, ranges) = join_words_with_byte_ranges(&words);
+        let mut probs = HashMap::new();
+        // Sub-threshold semantic peaks (0.18 / 0.21 < 0.25) on a 33-char run-on span:
+        probs.insert(ranges[1].unwrap().1, 0.18);
+        probs.insert(ranges[7].unwrap().1, 0.21);
+
+        let splits = map_end_probs_to_splits(
+            &words,
+            0,
+            words.len() - 1,
+            &ranges,
+            &probs,
+            0.25,
+            Some(22),
+        );
+        assert_eq!(splits, vec![1, 7]);
+    }
+
+    #[test]
+    fn sat_pure_profile_skips_ja_spoken_rules_for_nanika_and_nandaka() {
+        use crate::sentence_boundary::profile::profile_for_lang_with;
+        use crate::sentence_boundary::semantic::build_split_points_from_hard_boundaries;
+
+        let words: Vec<WordTokenDto> = ["先っぽ", "から", "何", "か", "出てきた", "わよ"]
+            .into_iter()
+            .map(WordTokenDto::untimed)
+            .collect();
+
+        let rule_profile = profile_for_lang_with("ja", true, false, false);
+        assert!(
+            !build_split_points_from_hard_boundaries(&words[..], &*rule_profile).is_empty(),
+            "legacy rules split on bare か"
+        );
+
+        let pure_profile = profile_for_lang_with("ja", true, true, false);
+        assert!(
+            build_split_points_from_hard_boundaries(&words[..], &*pure_profile).is_empty(),
+            "SaT pure mode must not split 先っぽから何か / 出てきたわよ"
+        );
     }
 
     #[test]
@@ -1077,7 +1249,8 @@ mod tests {
             .map(WordTokenDto::untimed)
             .collect();
         let tuning = TuningConfig::default();
-        let splits = sat_split_points_for_spans(&words, &[(0, words.len() - 1)], &tuning);
+        let span = [(0, words.len() - 1)];
+        let splits = sat_split_points_for_spans(&words, &span, &tuning, Some(22));
         assert!(splits.is_empty());
     }
 }
