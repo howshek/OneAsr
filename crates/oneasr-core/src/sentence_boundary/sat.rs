@@ -349,7 +349,9 @@ impl SatModel {
         let config: SatConfig = serde_json::from_str(&config_text)
             .map_err(|e| format!("failed to parse {}: {e}", config_path.display()))?;
 
-        if config.num_attention_heads == 0 || !config.hidden_size.is_multiple_of(config.num_attention_heads) {
+        if config.num_attention_heads == 0
+            || !config.hidden_size.is_multiple_of(config.num_attention_heads)
+        {
             return Err(format!(
                 "invalid SaT head config: hidden_size={} num_attention_heads={}",
                 config.hidden_size, config.num_attention_heads
@@ -731,7 +733,11 @@ fn is_shiftable_final_particle(token: &str) -> bool {
 }
 
 fn ends_with_opening_punct(token: &str) -> bool {
-    token.trim().chars().last().is_some_and(is_opening_punctuation)
+    token
+        .trim()
+        .chars()
+        .next_back()
+        .is_some_and(is_opening_punctuation)
 }
 
 fn starts_with_closing_punct(token: &str) -> bool {
@@ -758,7 +764,7 @@ fn compute_windows(total: usize, max_window: usize, stride: usize) -> Vec<(usize
     if total == 0 {
         return Vec::new();
     }
-    let block = max_window.min(total).max(1);
+    let block = max_window.clamp(1, total);
     let step = stride.max(1);
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -901,8 +907,7 @@ fn load_2d_transposed(st: &SafeTensors<'_>, name: &str) -> Result<Array2<f32>, S
     let (rows, cols) = (shape[0], shape[1]);
     let data = tensor_to_vec(&view, name)?;
     let mut transposed = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        let src_row = &data[r * cols..(r + 1) * cols];
+    for (r, src_row) in data.chunks_exact(cols).enumerate() {
         for (c, &val) in src_row.iter().enumerate() {
             transposed[c * rows + r] = val;
         }
