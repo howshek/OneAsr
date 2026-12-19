@@ -159,7 +159,7 @@ struct SatWeights {
     classifier_b: f32,
 }
 
-pub(super) pub(super) struct SatModel {
+pub(super) struct SatModel {
     tokenizer: Tokenizer,
     weights: SatWeights,
 }

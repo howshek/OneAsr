@@ -239,7 +239,7 @@ fn snap_orphan_anchor_words(words: &mut [WordTokenDto]) {
 }
 
 fn build_char_timings(words: &[WordTokenDto]) -> Vec<CharTiming> {
-    let mut out = Vec::new();
+    let mut out: Vec<CharTiming> = Vec::new();
     for (orig_idx, w) in words.iter().enumerate() {
         let trimmed = w.word.trim();
         if trimmed.is_empty() {
