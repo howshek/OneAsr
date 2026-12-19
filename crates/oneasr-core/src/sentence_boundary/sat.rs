@@ -18,7 +18,7 @@ use crate::settings::TuningConfig;
 use super::boundary_rules::{
     is_closing_punctuation, is_ja_honorific_prefix_bind, is_ja_name_suffix_bind,
     is_line_start_bound_particle, is_numeric_continuation, is_opening_punctuation, is_split_hai,
-    strip_token,
+    is_split_ja_starter, strip_token,
 };
 use super::types::SplitReason;
 use super::util::spacing_pieces;
@@ -26,6 +26,11 @@ use super::util::spacing_pieces;
 const MAX_TOKENS_PER_WINDOW: usize = 510;
 const WINDOW_STRIDE: usize = 256;
 const MIN_SPAN_NON_WS_CHARS: usize = 6;
+const PAUSE_JOINT_GAP_SEC: f64 = 0.9;
+const PAUSE_JOINT_SCALE: f32 = 0.32;
+const PAUSE_JOINT_FLOOR: f32 = 0.06;
+const INTRA_PAUSE_SCALE: f32 = 0.6;
+const INTRA_PAUSE_FLOOR: f32 = 0.12;
 
 const SHIFT_FINAL_PARTICLES: &[&str] = &[
     "っ", "ッ", "ー", "ｰ", "ね", "よ", "な", "さ", "わ", "ぞ", "ぜ", "か", "の", "もん", "よね",
@@ -590,56 +595,79 @@ pub(super) fn is_sat_available(tuning: &TuningConfig) -> bool {
     cached_sat_model(Path::new(dir_str)).is_some()
 }
 
-pub(super) fn sat_split_points_for_spans(
-    words: &[WordTokenDto],
+#[derive(Default)]
+struct SpanSatResult {
+    inter_word_splits: Vec<usize>,
+    intra_word_splits: Vec<(usize, Vec<usize>)>,
+}
+
+struct SpanInference<'a> {
+    span_start: usize,
+    span_end: usize,
+    span_text: &'a str,
+    ranges: &'a [Option<(usize, usize)>],
+    end_probs: &'a HashMap<usize, f32>,
+}
+
+struct OverlongFallback<'a> {
+    span_start: usize,
+    span_end: usize,
+    max_chars: usize,
+    fallback_floor: f32,
+    candidate_probs: &'a HashMap<usize, f32>,
+    intra_barriers: &'a [usize],
+}
+
+pub(super) fn apply_sat_splits(
+    words: &mut Vec<WordTokenDto>,
+    hard_split_points: &mut Vec<(usize, SplitReason)>,
     semantic_spans: &[(usize, usize)],
     tuning: &TuningConfig,
     soft_max_chars: Option<usize>,
-) -> Vec<(usize, SplitReason)> {
+) {
     if !tuning.use_sat {
-        return Vec::new();
+        return;
     }
     let dir_str = tuning.sat_model_dir.trim();
     if dir_str.is_empty() {
-        return Vec::new();
+        return;
     }
     let Some(model) = cached_sat_model(Path::new(dir_str)) else {
-        return Vec::new();
+        return;
     };
     let threshold = tuning.sat_threshold;
 
-    let mut split_indices: Vec<usize> = semantic_spans
+    let results: Vec<SpanSatResult> = semantic_spans
         .par_iter()
-        .flat_map(|&(span_start, span_end)| {
-            if span_end <= span_start || span_end >= words.len() {
-                return Vec::new();
+        .filter_map(|&(span_start, span_end)| {
+            if span_end < span_start || span_end >= words.len() {
+                return None;
             }
             let span_words = &words[span_start..=span_end];
             let (span_text, ranges) = join_words_with_byte_ranges(span_words);
             if span_text.chars().filter(|c| !c.is_whitespace()).count() < MIN_SPAN_NON_WS_CHARS {
-                return Vec::new();
+                return None;
             }
             let Ok(end_probs) = model.predict_end_byte_probs(&span_text) else {
-                return Vec::new();
+                return None;
             };
-            map_end_probs_to_splits(
-                words,
+            let span = SpanInference {
                 span_start,
                 span_end,
-                &ranges,
-                &end_probs,
+                span_text: &span_text,
+                ranges: &ranges,
+                end_probs: &end_probs,
+            };
+            Some(map_end_probs_to_span_result(
+                words,
+                &span,
                 threshold,
                 soft_max_chars,
-            )
+            ))
         })
         .collect();
 
-    split_indices.sort_unstable();
-    split_indices.dedup();
-    split_indices
-        .into_iter()
-        .map(|idx| (idx, SplitReason::TerminalPunctuation))
-        .collect()
+    apply_span_results_to_words(words, hard_split_points, results);
 }
 
 fn join_words_with_byte_ranges(words: &[WordTokenDto]) -> (String, Vec<Option<(usize, usize)>>) {
@@ -668,31 +696,92 @@ fn join_words_with_byte_ranges(words: &[WordTokenDto]) -> (String, Vec<Option<(u
     (text, ranges)
 }
 
-fn map_end_probs_to_splits(
+fn inter_word_gap(words: &[WordTokenDto], idx: usize) -> f64 {
+    let Some(left) = words.get(idx) else {
+        return 0.0;
+    };
+    let Some(right) = words.get(idx + 1) else {
+        return 0.0;
+    };
+    if left.end.is_finite() && right.start.is_finite() {
+        (right.start - left.end).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn map_end_probs_to_span_result(
     words: &[WordTokenDto],
-    span_start: usize,
-    span_end: usize,
-    ranges: &[Option<(usize, usize)>],
-    end_probs: &HashMap<usize, f32>,
+    span: &SpanInference<'_>,
     threshold: f32,
     soft_max_chars: Option<usize>,
-) -> Vec<usize> {
-    let span_len = span_end - span_start + 1;
+) -> SpanSatResult {
+    let span_len = span.span_end - span.span_start + 1;
     let mut candidate_probs = HashMap::<usize, f32>::new();
-    let mut out = Vec::new();
+    let mut inter_word_splits = Vec::new();
+    let mut intra_word_splits = Vec::new();
+    let mut intra_barriers = Vec::new();
 
-    for local_i in 0..span_len.saturating_sub(1) {
-        let Some((_, left_end)) = ranges[local_i] else {
+    for (local_i, &range) in span.ranges.iter().enumerate().take(span_len) {
+        let Some((w_start, w_end)) = range else {
             continue;
         };
-        let next_start = ranges[local_i + 1..]
+        let global_i = span.span_start + local_i;
+        let word = &words[global_i];
+        if w_end > w_start
+            && word.word.len() == w_end - w_start
+            && &span.span_text[w_start..w_end] == word.word.as_str()
+        {
+            let prev_gap = global_i
+                .checked_sub(1)
+                .map(|p| inter_word_gap(words, p))
+                .unwrap_or(0.0);
+            let next_gap = inter_word_gap(words, global_i);
+            let intra_threshold = if prev_gap.max(next_gap) >= PAUSE_JOINT_GAP_SEC {
+                (threshold * INTRA_PAUSE_SCALE).max(INTRA_PAUSE_FLOOR)
+            } else {
+                threshold
+            };
+            let next_word = words.get(global_i + 1).map(|w| w.word.as_str()).unwrap_or("");
+            let mut cuts = Vec::new();
+            let mut last_cut = 0usize;
+            for byte_pos in (w_start + 1)..w_end {
+                let Some(&prob) = span.end_probs.get(&byte_pos) else {
+                    continue;
+                };
+                if prob < intra_threshold {
+                    continue;
+                }
+                let rel = byte_pos - w_start;
+                if rel <= last_cut || !word.word.is_char_boundary(rel) {
+                    continue;
+                }
+                let left_part = &word.word[last_cut..rel];
+                let right_part = &word.word[rel..];
+                if is_valid_intra_token_split(left_part, right_part, next_word) {
+                    cuts.push(rel);
+                    last_cut = rel;
+                }
+            }
+            if !cuts.is_empty() {
+                intra_word_splits.push((global_i, cuts));
+                intra_barriers.push(global_i);
+            }
+        }
+    }
+
+    for local_i in 0..span_len.saturating_sub(1) {
+        let Some((_, left_end)) = span.ranges[local_i] else {
+            continue;
+        };
+        let next_start = span.ranges[local_i + 1..]
             .iter()
             .find_map(|r| r.map(|(s, _)| s))
             .unwrap_or(left_end);
 
         let mut max_prob = 0.0f32;
         for byte_pos in left_end..=next_start {
-            if let Some(&p) = end_probs.get(&byte_pos)
+            if let Some(&p) = span.end_probs.get(&byte_pos)
                 && p > max_prob
             {
                 max_prob = p;
@@ -702,8 +791,8 @@ fn map_end_probs_to_splits(
             continue;
         }
 
-        let candidate = span_start + local_i;
-        if let Some(resolved) = resolve_guarded_split(words, candidate, span_end) {
+        let candidate = span.span_start + local_i;
+        if let Some(resolved) = resolve_guarded_split(words, candidate, span.span_end) {
             candidate_probs
                 .entry(resolved)
                 .and_modify(|prev| {
@@ -712,8 +801,14 @@ fn map_end_probs_to_splits(
                     }
                 })
                 .or_insert(max_prob);
-            if max_prob >= threshold && out.last().copied() != Some(resolved) {
-                out.push(resolved);
+            let gap = inter_word_gap(words, resolved);
+            let eff_threshold = if gap >= PAUSE_JOINT_GAP_SEC {
+                (threshold * PAUSE_JOINT_SCALE).max(PAUSE_JOINT_FLOOR)
+            } else {
+                threshold
+            };
+            if max_prob >= eff_threshold && inter_word_splits.last().copied() != Some(resolved) {
+                inter_word_splits.push(resolved);
             }
         }
     }
@@ -722,20 +817,207 @@ fn map_end_probs_to_splits(
         && max_chars > 0
     {
         let fallback_floor = (threshold * 0.35).max(0.05);
-        add_overlong_peak_splits(
-            words,
-            span_start,
-            span_end,
-            &candidate_probs,
+        let cfg = OverlongFallback {
+            span_start: span.span_start,
+            span_end: span.span_end,
             max_chars,
             fallback_floor,
-            &mut out,
-        );
+            candidate_probs: &candidate_probs,
+            intra_barriers: &intra_barriers,
+        };
+        add_overlong_peak_splits(words, &cfg, &mut inter_word_splits);
     }
 
-    out.sort_unstable();
-    out.dedup();
+    inter_word_splits.sort_unstable();
+    inter_word_splits.dedup();
+    SpanSatResult {
+        inter_word_splits,
+        intra_word_splits,
+    }
+}
+
+fn apply_span_results_to_words(
+    words: &mut Vec<WordTokenDto>,
+    hard_split_points: &mut Vec<(usize, SplitReason)>,
+    results: Vec<SpanSatResult>,
+) {
+    let mut inter_splits = Vec::new();
+    let mut intra_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    for res in results {
+        inter_splits.extend(res.inter_word_splits);
+        for (word_idx, cuts) in res.intra_word_splits {
+            intra_map.entry(word_idx).or_default().extend(cuts);
+        }
+    }
+
+    if inter_splits.is_empty() && intra_map.is_empty() {
+        return;
+    }
+
+    if intra_map.is_empty() {
+        inter_splits.sort_unstable();
+        inter_splits.dedup();
+        hard_split_points.extend(
+            inter_splits
+                .into_iter()
+                .map(|idx| (idx, SplitReason::TerminalPunctuation)),
+        );
+        hard_split_points.sort_by_key(|(index, _)| *index);
+        hard_split_points.dedup_by_key(|(index, _)| *index);
+        return;
+    }
+
+    for cuts in intra_map.values_mut() {
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
+
+    let orig_len = words.len();
+    let mut new_words = Vec::with_capacity(orig_len + intra_map.len());
+    let mut orig_end_to_new_end = vec![0usize; orig_len];
+    let mut new_intra_splits = Vec::new();
+
+    for (orig_idx, word) in words.iter().enumerate() {
+        if let Some(cuts) = intra_map.get(&orig_idx) {
+            let pieces = split_word_token(word, cuts);
+            let piece_count = pieces.len();
+            for (p_idx, piece) in pieces.into_iter().enumerate() {
+                let new_idx = new_words.len();
+                new_words.push(piece);
+                if p_idx + 1 < piece_count {
+                    new_intra_splits.push((new_idx, SplitReason::TerminalPunctuation));
+                }
+            }
+            orig_end_to_new_end[orig_idx] = new_words.len() - 1;
+        } else {
+            let new_idx = new_words.len();
+            new_words.push(word.clone());
+            orig_end_to_new_end[orig_idx] = new_idx;
+        }
+    }
+
+    let mut remapped_hard: Vec<(usize, SplitReason)> = hard_split_points
+        .iter()
+        .filter_map(|&(idx, reason)| orig_end_to_new_end.get(idx).map(|&mapped| (mapped, reason)))
+        .collect();
+    remapped_hard.extend(new_intra_splits);
+    remapped_hard.extend(inter_splits.into_iter().filter_map(|idx| {
+        orig_end_to_new_end
+            .get(idx)
+            .map(|&mapped| (mapped, SplitReason::TerminalPunctuation))
+    }));
+    remapped_hard.sort_by_key(|(index, _)| *index);
+    remapped_hard.dedup_by_key(|(index, _)| *index);
+
+    *words = new_words;
+    *hard_split_points = remapped_hard;
+}
+
+fn split_word_token(word: &WordTokenDto, byte_cuts: &[usize]) -> Vec<WordTokenDto> {
+    let mut parts: Vec<&str> = Vec::with_capacity(byte_cuts.len() + 1);
+    let mut prev = 0usize;
+    for &cut in byte_cuts {
+        if cut > prev && cut < word.word.len() && word.word.is_char_boundary(cut) {
+            parts.push(&word.word[prev..cut]);
+            prev = cut;
+        }
+    }
+    if prev < word.word.len() {
+        parts.push(&word.word[prev..]);
+    }
+    if parts.len() <= 1 {
+        return vec![word.clone()];
+    }
+
+    let char_counts: Vec<usize> = parts.iter().map(|p| p.chars().count().max(1)).collect();
+    let total_chars: usize = char_counts.iter().sum();
+    let valid_time = word.start.is_finite() && word.end.is_finite() && word.end > word.start;
+    let duration = if valid_time {
+        word.end - word.start
+    } else {
+        0.0
+    };
+
+    let mut out = Vec::with_capacity(parts.len());
+    let mut chars_so_far = 0usize;
+    for (idx, (&part, &chars)) in parts.iter().zip(char_counts.iter()).enumerate() {
+        let (start, end) = if valid_time {
+            let s = word.start + duration * (chars_so_far as f64 / total_chars as f64);
+            let e = if idx + 1 == parts.len() {
+                word.end
+            } else {
+                word.start + duration * ((chars_so_far + chars) as f64 / total_chars as f64)
+            };
+            (s, e)
+        } else {
+            (word.start, word.end)
+        };
+        chars_so_far += chars;
+        out.push(WordTokenDto {
+            start,
+            end,
+            word: part.to_string(),
+        });
+    }
     out
+}
+
+fn is_valid_intra_token_split(left_part: &str, right_part: &str, next_word: &str) -> bool {
+    if left_part.trim().is_empty() || right_part.trim().is_empty() {
+        return false;
+    }
+    if ends_with_opening_punct(left_part) || starts_with_closing_punct(right_part) {
+        return false;
+    }
+    if is_numeric_continuation(left_part, right_part) {
+        return false;
+    }
+    if starts_with_ja_orthographic_tail(right_part) {
+        return false;
+    }
+    if is_ja_honorific_prefix_bind(left_part, right_part)
+        || is_ja_name_suffix_bind(left_part, right_part)
+        || is_split_hai(left_part, right_part)
+    {
+        return false;
+    }
+    if is_line_start_bound_particle(right_part) && !is_split_ja_starter(right_part, next_word) {
+        return false;
+    }
+    if is_same_script_compound(left_part, right_part) {
+        return false;
+    }
+    true
+}
+
+fn is_same_script_compound(left_part: &str, right_part: &str) -> bool {
+    let Some(l_ch) = left_part.chars().next_back() else {
+        return false;
+    };
+    let Some(r_ch) = right_part.chars().next() else {
+        return false;
+    };
+    if l_ch.is_ascii_alphanumeric() && r_ch.is_ascii_alphanumeric() {
+        return true;
+    }
+    if is_cjk_ideograph(l_ch) && is_cjk_ideograph(r_ch) {
+        return true;
+    }
+    if is_katakana_char(l_ch) && is_katakana_char(r_ch) {
+        return true;
+    }
+    false
+}
+
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3005
+    )
+}
+
+fn is_katakana_char(c: char) -> bool {
+    matches!(c as u32, 0x30A0..=0x30FF | 0xFF66..=0xFF9F)
 }
 
 fn count_non_ws_chars(words: &[WordTokenDto], start: usize, end: usize) -> usize {
@@ -747,36 +1029,35 @@ fn count_non_ws_chars(words: &[WordTokenDto], start: usize, end: usize) -> usize
 
 fn add_overlong_peak_splits(
     words: &[WordTokenDto],
-    span_start: usize,
-    span_end: usize,
-    candidate_probs: &HashMap<usize, f32>,
-    max_chars: usize,
-    fallback_floor: f32,
+    cfg: &OverlongFallback<'_>,
     splits: &mut Vec<usize>,
 ) {
     const MIN_SIDE_CHARS: usize = 4;
 
+    let mut barriers = splits.clone();
+    barriers.extend_from_slice(cfg.intra_barriers);
+    barriers.sort_unstable();
+    barriers.dedup();
+
     let mut queue = Vec::new();
-    let mut cursor = span_start;
-    splits.sort_unstable();
-    splits.dedup();
-    for &cut in splits.iter() {
-        if cut >= cursor && cut < span_end {
+    let mut cursor = cfg.span_start;
+    for cut in barriers {
+        if cut >= cursor && cut < cfg.span_end {
             queue.push((cursor, cut));
             cursor = cut + 1;
         }
     }
-    if cursor <= span_end {
-        queue.push((cursor, span_end));
+    if cursor <= cfg.span_end {
+        queue.push((cursor, cfg.span_end));
     }
 
     while let Some((sub_start, sub_end)) = queue.pop() {
-        if sub_end <= sub_start || count_non_ws_chars(words, sub_start, sub_end) <= max_chars {
+        if sub_end <= sub_start || count_non_ws_chars(words, sub_start, sub_end) <= cfg.max_chars {
             continue;
         }
         let mut best: Option<(usize, f32)> = None;
-        for (&idx, &prob) in candidate_probs {
-            if idx < sub_start || idx >= sub_end || prob < fallback_floor {
+        for (&idx, &prob) in cfg.candidate_probs {
+            if idx < sub_start || idx >= sub_end || prob < cfg.fallback_floor {
                 continue;
             }
             if count_non_ws_chars(words, sub_start, idx) < MIN_SIDE_CHARS
@@ -817,12 +1098,13 @@ fn resolve_guarded_split(
             return None;
         }
 
-        if is_shiftable_final_particle(right) {
+        let split_starter = is_split_ja_starter(right, next2);
+        if !split_starter && is_shiftable_final_particle(right) {
             idx += 1;
             continue;
         }
 
-        if is_line_start_bound_particle(right) && !is_split_hai(right, next2) {
+        if !split_starter && is_line_start_bound_particle(right) {
             return None;
         }
 
@@ -1163,7 +1445,7 @@ mod tests {
         .into_iter()
         .map(WordTokenDto::untimed)
         .collect();
-        let (_text, ranges) = join_words_with_byte_ranges(&words);
+        let (text, ranges) = join_words_with_byte_ranges(&words);
         let mut probs = HashMap::new();
         // Fire right after "困ったな" (index 1)
         probs.insert(ranges[1].unwrap().1, 0.90);
@@ -1172,9 +1454,16 @@ mod tests {
         // Fire after "な" (index 7), right before "っ" (index 8): must shift to after "っ" (index 8)!
         probs.insert(ranges[7].unwrap().1, 0.85);
 
-        let splits =
-            map_end_probs_to_splits(&words, 0, words.len() - 1, &ranges, &probs, 0.25, Some(22));
-        assert_eq!(splits, vec![1, 8]);
+        let span = SpanInference {
+            span_start: 0,
+            span_end: words.len() - 1,
+            span_text: &text,
+            ranges: &ranges,
+            end_probs: &probs,
+        };
+        let res = map_end_probs_to_span_result(&words, &span, 0.25, Some(22));
+        assert_eq!(res.inter_word_splits, vec![1, 8]);
+        assert!(res.intra_word_splits.is_empty());
     }
 
     #[test]
@@ -1194,15 +1483,169 @@ mod tests {
         .into_iter()
         .map(WordTokenDto::untimed)
         .collect();
-        let (_text, ranges) = join_words_with_byte_ranges(&words);
+        let (text, ranges) = join_words_with_byte_ranges(&words);
         let mut probs = HashMap::new();
         // Sub-threshold semantic peaks (0.18 / 0.21 < 0.25) on a 33-char run-on span:
         probs.insert(ranges[1].unwrap().1, 0.18);
         probs.insert(ranges[7].unwrap().1, 0.21);
 
-        let splits =
-            map_end_probs_to_splits(&words, 0, words.len() - 1, &ranges, &probs, 0.25, Some(22));
-        assert_eq!(splits, vec![1, 7]);
+        let span = SpanInference {
+            span_start: 0,
+            span_end: words.len() - 1,
+            span_text: &text,
+            ranges: &ranges,
+            end_probs: &probs,
+        };
+        let res = map_end_probs_to_span_result(&words, &span, 0.25, Some(22));
+        assert_eq!(res.inter_word_splits, vec![1, 7]);
+    }
+
+    #[test]
+    fn sat_allows_split_japanese_starters_without_shifting() {
+        let words: Vec<WordTokenDto> = [
+            "かけて",
+            "くる",
+            "で",
+            "も",
+            "大丈夫",
+            "よ",
+            "な",
+            "ので",
+            "行く",
+            "ね",
+            "だ",
+            "って",
+            "無理",
+        ]
+        .into_iter()
+        .map(WordTokenDto::untimed)
+        .collect();
+        let (text, ranges) = join_words_with_byte_ranges(&words);
+        let mut probs = HashMap::new();
+        // Split before で+も (1), before な+ので (5), and before だ+って (9)
+        probs.insert(ranges[1].unwrap().1, 0.85);
+        probs.insert(ranges[5].unwrap().1, 0.85);
+        probs.insert(ranges[9].unwrap().1, 0.85);
+
+        let span = SpanInference {
+            span_start: 0,
+            span_end: words.len() - 1,
+            span_text: &text,
+            ranges: &ranges,
+            end_probs: &probs,
+        };
+        let res = map_end_probs_to_span_result(&words, &span, 0.25, Some(22));
+        assert_eq!(res.inter_word_splits, vec![1, 5, 9]);
+    }
+
+    #[test]
+    fn sat_splits_fused_hiragana_tokens_and_protects_compounds() {
+        let mut words = vec![
+            WordTokenDto {
+                start: 10.0,
+                end: 11.0,
+                word: "持ってきてない".to_string(),
+            },
+            WordTokenDto {
+                start: 12.8,
+                end: 13.7,
+                word: "しもう".to_string(),
+            },
+            WordTokenDto {
+                start: 15.8,
+                end: 16.5,
+                word: "部長".to_string(),
+            },
+            WordTokenDto {
+                start: 16.5,
+                end: 17.2,
+                word: "サンドイッチ".to_string(),
+            },
+            WordTokenDto {
+                start: 18.5,
+                end: 19.1,
+                word: "ねう".to_string(),
+            },
+            WordTokenDto {
+                start: 19.1,
+                end: 19.4,
+                word: "ん".to_string(),
+            },
+        ];
+        let (text, ranges) = join_words_with_byte_ranges(&words);
+        let mut probs = HashMap::new();
+        // Fire inside "しもう" after "し" (3 bytes) with sub-threshold 0.18 boosted by 1.8s pause
+        probs.insert(ranges[1].unwrap().0 + "し".len(), 0.18);
+        // Misfire inside Kanji compound "部長" and Katakana compound "サンドイッチ": must be blocked!
+        probs.insert(ranges[2].unwrap().0 + "部".len(), 0.95);
+        probs.insert(ranges[3].unwrap().0 + "サンド".len(), 0.95);
+        // Fire inside "ねう" after "ね" (3 bytes)
+        probs.insert(ranges[4].unwrap().0 + "ね".len(), 0.80);
+
+        let span = SpanInference {
+            span_start: 0,
+            span_end: words.len() - 1,
+            span_text: &text,
+            ranges: &ranges,
+            end_probs: &probs,
+        };
+        let res = map_end_probs_to_span_result(&words, &span, 0.25, Some(22));
+        assert_eq!(res.intra_word_splits, vec![(1, vec![3]), (4, vec![3])]);
+
+        let mut hard_splits = vec![(1, SplitReason::VadGap)];
+        apply_span_results_to_words(&mut words, &mut hard_splits, vec![res]);
+
+        let joined = words
+            .iter()
+            .map(|w| w.word.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        let expected = "持ってきてない|し|もう|部長|サンドイッチ|ね|う|ん";
+        assert_eq!(joined, expected);
+        // "しもう" (12.8..13.7, 3 chars) -> "し" (12.8..13.1), "もう" (13.1..13.7)
+        assert!((words[1].start - 12.8).abs() < 1e-6);
+        assert!((words[1].end - 13.1).abs() < 1e-6);
+        assert!((words[2].start - 13.1).abs() < 1e-6);
+        assert!((words[2].end - 13.7).abs() < 1e-6);
+        // Intra split after "し" (1), remapped VadGap after "もう" (2), intra split after "ね" (5)
+        let split_indices: Vec<usize> = hard_splits.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(split_indices, vec![1, 2, 5]);
+    }
+
+    #[test]
+    fn pause_aware_threshold_boosts_weak_sat_signal_across_long_pause() {
+        let words = vec![
+            WordTokenDto {
+                start: 0.0,
+                end: 1.0,
+                word: "義和君".to_string(),
+            },
+            WordTokenDto {
+                start: 2.3,
+                end: 3.1,
+                word: "おばさん".to_string(),
+            },
+            WordTokenDto {
+                start: 3.15,
+                end: 3.8,
+                word: "来たよ".to_string(),
+            },
+        ];
+        let (text, ranges) = join_words_with_byte_ranges(&words);
+        let mut probs = HashMap::new();
+        // Both boundaries have weak 0.10 prob; only index 0 (1.3s gap) passes pause-joint gate.
+        probs.insert(ranges[0].unwrap().1, 0.10);
+        probs.insert(ranges[1].unwrap().1, 0.10);
+
+        let span = SpanInference {
+            span_start: 0,
+            span_end: words.len() - 1,
+            span_text: &text,
+            ranges: &ranges,
+            end_probs: &probs,
+        };
+        let res = map_end_probs_to_span_result(&words, &span, 0.25, Some(22));
+        assert_eq!(res.inter_word_splits, vec![0]);
     }
 
     #[test]
@@ -1226,17 +1669,20 @@ mod tests {
             build_split_points_from_hard_boundaries(&words[..], &*pure_profile).is_empty(),
             "SaT pure mode must not split 先っぽから何か / 出てきたわよ"
         );
+        assert_eq!(pure_profile.force_unit_ceiling(22.0), 25.0);
     }
 
     #[test]
     fn empty_sat_dir_is_a_clean_noop() {
-        let words: Vec<WordTokenDto> = ["困った", "な", "ちゃんと", "働く"]
+        let mut words: Vec<WordTokenDto> = ["困った", "な", "ちゃんと", "働く"]
             .into_iter()
             .map(WordTokenDto::untimed)
             .collect();
+        let mut splits = Vec::new();
         let tuning = TuningConfig::default();
         let span = [(0, words.len() - 1)];
-        let splits = sat_split_points_for_spans(&words, &span, &tuning, Some(22));
+        apply_sat_splits(&mut words, &mut splits, &span, &tuning, Some(22));
         assert!(splits.is_empty());
+        assert_eq!(words.len(), 4);
     }
 }

@@ -710,6 +710,13 @@ impl LanguageProfile for JapaneseProfile {
     fn length_grace_units(&self) -> f64 {
         6.0
     }
+    fn force_unit_ceiling(&self, limit: f64) -> f64 {
+        if self.use_budoux || !self.use_spoken_rules {
+            limit + 3.0
+        } else {
+            limit
+        }
+    }
     fn use_ja_spoken_rules(&self) -> bool {
         self.use_spoken_rules
     }

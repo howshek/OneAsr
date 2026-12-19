@@ -519,6 +519,23 @@ pub(super) fn is_split_hai(left: &str, right: &str) -> bool {
     r == "い" || r.starts_with("いじゃあ") || r.starts_with("いえ") || r == "いはい"
 }
 
+pub(super) fn is_split_ja_starter(right: &str, next2: &str) -> bool {
+    if is_split_hai(right, next2) {
+        return true;
+    }
+    let r = strip_token(right);
+    let n = strip_token(next2);
+    match r {
+        "で" => matches!(n, "も" | "は"),
+        "だ" => matches!(n, "から" | "って" | "けど" | "けれど" | "けれども" | "が"),
+        "な" => matches!(n, "ので" | "のに" | "んだ" | "んで" | "んか" | "に" | "るほど"),
+        "と" => matches!(n, "いうか" | "ゆうか" | "ころで" | "にかく" | "りあえず"),
+        "も" => matches!(n, "う" | "ちろん" | "しかして" | "しもし" | "っと"),
+        "へ" => matches!(n, "え" | "ぇ"),
+        _ => false,
+    }
+}
+
 pub(super) fn is_suru_compound_bind(left: &str, right: &str) -> bool {
     let r = strip_ja_end_particles(strip_token(right));
     const SURU: &[&str] = &[
@@ -736,6 +753,10 @@ pub(super) fn is_ja_honorific_prefix_bind(left: &str, right: &str) -> bool {
 }
 
 pub(super) fn is_japanese_lexical_bind(left: &str, right: &str) -> bool {
+    is_japanese_strict_lexical_bind(left, right) || is_hiragana_continuation_bind(left, right)
+}
+
+pub(super) fn is_japanese_strict_lexical_bind(left: &str, right: &str) -> bool {
     is_japanese_orthographic_bind(left, right)
         || is_katakana_run_bind(left, right)
         || is_ja_address_greeting_bind(left, right)
@@ -743,7 +764,6 @@ pub(super) fn is_japanese_lexical_bind(left: &str, right: &str) -> bool {
         || is_suru_compound_bind(left, right)
         || is_ja_name_suffix_bind(left, right)
         || is_te_auxiliary_bind(left, right)
-        || is_hiragana_continuation_bind(left, right)
         || is_split_hai(left, right)
         || is_split_copula_ta(left, right)
 }

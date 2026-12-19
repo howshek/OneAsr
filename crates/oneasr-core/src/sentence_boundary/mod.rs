@@ -82,13 +82,23 @@ fn vad_gap_split_points_with(
                         || (!boundary_rules::is_japanese_spoken_end(prev, left, right, next2)
                             && !boundary_rules::is_ja_turn_start_after(left, right, next2)))
                     && budoux::is_ja_budoux_glued(left, right);
+                let strict_bind = if use_ja_spoken_rules {
+                    boundary_rules::is_japanese_lexical_bind(left, right)
+                } else {
+                    boundary_rules::is_japanese_strict_lexical_bind(left, right)
+                };
+                let split_starter_exempt = if use_ja_spoken_rules {
+                    boundary_rules::is_split_hai(right, next2)
+                } else {
+                    boundary_rules::is_split_ja_starter(right, next2)
+                };
                 let lexical_bound = !has_break_terminal_punctuation(left)
                     && !boundary_rules::is_ja_pure_filler(left)
                     && !boundary_rules::is_ja_pure_filler(right)
                     && (budoux_glued
-                        || boundary_rules::is_japanese_lexical_bind(left, right)
+                        || strict_bind
                         || (boundary_rules::is_line_start_bound_particle(right)
-                            && !boundary_rules::is_split_hai(right, next2)));
+                            && !split_starter_exempt));
                 if lexical_bound {
                     return None;
                 }
@@ -140,7 +150,7 @@ pub fn build_source_sentences_from_words_with_tuning(
         return Err("words is empty".to_string());
     }
 
-    let normalized_words = normalize_for_grouping(&request);
+    let mut normalized_words = normalize_for_grouping(&request);
     if normalized_words.is_empty() {
         return Err("words is empty".to_string());
     }
@@ -157,11 +167,6 @@ pub fn build_source_sentences_from_words_with_tuning(
     );
     let preset = subtitle_length_preset_from_id(&request.subtitle_length_preset);
 
-    let micro_chunks = build_micro_chunks(&normalized_words, &vad_index);
-    if micro_chunks.is_empty() {
-        return Err("failed to build micro chunks".to_string());
-    }
-
     let mut hard_split_points =
         build_split_points_from_hard_boundaries(&normalized_words[..], &*profile);
     if request.vad_refine {
@@ -177,17 +182,17 @@ pub fn build_source_sentences_from_words_with_tuning(
         let initial_spans = split_points_to_spans(normalized_words.len(), &hard_split_points);
         let limit = profile.source_limit(preset) as usize;
         let soft_max_chars = profile.is_char_based().then_some(limit);
-        let sat_splits = sat::sat_split_points_for_spans(
-            &normalized_words,
+        sat::apply_sat_splits(
+            &mut normalized_words,
+            &mut hard_split_points,
             &initial_spans,
             tuning,
             soft_max_chars,
         );
-        if !sat_splits.is_empty() {
-            hard_split_points.extend(sat_splits);
-            hard_split_points.sort_by_key(|(index, _)| *index);
-            hard_split_points.dedup_by_key(|(index, _)| *index);
-        }
+    }
+    let micro_chunks = build_micro_chunks(&normalized_words, &vad_index);
+    if micro_chunks.is_empty() {
+        return Err("failed to build micro chunks".to_string());
     }
     let hard_indices: std::collections::HashSet<usize> =
         hard_split_points.iter().map(|(index, _)| *index).collect();
