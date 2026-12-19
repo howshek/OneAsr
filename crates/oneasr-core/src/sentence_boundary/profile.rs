@@ -1135,8 +1135,16 @@ mod tests {
 
     #[test]
     fn japanese_korean_are_char_based() {
-        let ja_default = JapaneseProfile { use_budoux: false };
-        let ja_budoux = JapaneseProfile { use_budoux: true };
+        let ja_default = JapaneseProfile {
+            use_budoux: false,
+            use_spoken_rules: true,
+            ignore_terminal_punct: false,
+        };
+        let ja_budoux = JapaneseProfile {
+            use_budoux: true,
+            use_spoken_rules: true,
+            ignore_terminal_punct: false,
+        };
         assert!(ja_default.is_char_based());
         assert!(KoreanProfile.is_char_based());
         assert!(!ja_default.connectors().is_empty());

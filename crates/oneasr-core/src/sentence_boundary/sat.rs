@@ -1172,15 +1172,8 @@ mod tests {
         // Fire after "な" (index 7), right before "っ" (index 8): must shift to after "っ" (index 8)!
         probs.insert(ranges[7].unwrap().1, 0.85);
 
-        let splits = map_end_probs_to_splits(
-            &words,
-            0,
-            words.len() - 1,
-            &ranges,
-            &probs,
-            0.25,
-            Some(22),
-        );
+        let splits =
+            map_end_probs_to_splits(&words, 0, words.len() - 1, &ranges, &probs, 0.25, Some(22));
         assert_eq!(splits, vec![1, 8]);
     }
 
@@ -1207,15 +1200,8 @@ mod tests {
         probs.insert(ranges[1].unwrap().1, 0.18);
         probs.insert(ranges[7].unwrap().1, 0.21);
 
-        let splits = map_end_probs_to_splits(
-            &words,
-            0,
-            words.len() - 1,
-            &ranges,
-            &probs,
-            0.25,
-            Some(22),
-        );
+        let splits =
+            map_end_probs_to_splits(&words, 0, words.len() - 1, &ranges, &probs, 0.25, Some(22));
         assert_eq!(splits, vec![1, 7]);
     }
 

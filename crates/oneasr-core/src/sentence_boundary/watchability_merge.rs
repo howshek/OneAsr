@@ -196,8 +196,7 @@ fn can_merge(
     } else {
         words[left.end - 1].word.as_str()
     };
-    if profile.use_ja_spoken_rules()
-        && is_japanese_spoken_end(prev, last_word, first_right, next2)
+    if profile.use_ja_spoken_rules() && is_japanese_spoken_end(prev, last_word, first_right, next2)
     {
         return false;
     }
