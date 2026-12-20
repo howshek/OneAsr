@@ -1356,10 +1356,7 @@ fn compact_intra_cue_drift(
         let mut best_key = (0usize, 0usize, 0u64);
         for (idx, &(s, e)) in islands.iter().enumerate() {
             let weight = island_content_weight(&chars[s..e]);
-            let raw_len = chars[s..e]
-                .iter()
-                .filter(|c| !c.ch.is_whitespace())
-                .count();
+            let raw_len = chars[s..e].iter().filter(|c| !c.ch.is_whitespace()).count();
             let dur_ms = if chars[s].start.is_finite() && chars[e - 1].end.is_finite() {
                 ((chars[e - 1].end - chars[s].start).max(0.0) * 1000.0) as u64
             } else {
@@ -1438,12 +1435,9 @@ fn compact_intra_cue_drift(
             chars[seg.start - 1].gap_after =
                 (chars[seg.start].start - chars[seg.start - 1].end).max(0.0);
         }
-        if seg.end < total
-            && chars[seg.end - 1].end.is_finite()
-            && chars[seg.end].start.is_finite()
+        if seg.end < total && chars[seg.end - 1].end.is_finite() && chars[seg.end].start.is_finite()
         {
-            chars[seg.end - 1].gap_after =
-                (chars[seg.end].start - chars[seg.end - 1].end).max(0.0);
+            chars[seg.end - 1].gap_after = (chars[seg.end].start - chars[seg.end - 1].end).max(0.0);
         }
 
         let new_s = chars[seg.start].start;
@@ -1885,10 +1879,10 @@ mod tests {
         ];
         assert_eq!(texts, expected);
         for sent in &out.translation_sentences {
-            let dur = sent.end - sent.start;
+            let dur_ms = sent.end_ms - sent.start_ms;
             assert!(
-                dur <= 3.5,
-                "intra-cue drift must be compacted for '{}': {dur:.2}s",
+                dur_ms <= 3500,
+                "intra-cue drift must be compacted for '{}': {dur_ms}ms",
                 sent.text
             );
         }
@@ -1962,10 +1956,12 @@ mod tests {
             "もう我慢できなくなっちゃった。",
         ];
         assert_eq!(texts, expected);
-        let second_dur = out.translation_sentences[1].end - out.translation_sentences[1].start;
+        let second = &out.translation_sentences[1];
+        let second_dur_ms = second.end_ms - second.start_ms;
         assert!(
-            second_dur <= 3.5,
-            "second cue drift must be compacted: {second_dur:.2}s"
+            second_dur_ms <= 3500,
+            "second cue drift must be compacted for '{}': {second_dur_ms}ms",
+            second.text
         );
     }
 }
