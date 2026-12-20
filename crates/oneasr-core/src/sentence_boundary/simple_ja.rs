@@ -32,7 +32,7 @@ const MIN_FOLD_SIDE_CHARS: usize = 3;
 
 static LAST_SPLIT_LOG: Mutex<Option<String>> = Mutex::new(None);
 
-pub(super) fn take_last_split_log() -> Option<String> {
+pub(crate) fn take_last_split_log() -> Option<String> {
     LAST_SPLIT_LOG.lock().ok().and_then(|mut slot| slot.take())
 }
 

@@ -35,8 +35,8 @@ use watchability_merge::merge_watchability_spans_with;
 
 pub use assembly::{source_sentences_to_srt, source_sentences_to_vtt};
 pub(crate) use boundary_rules::{collapse_ja_filler_runs_text, is_ja_pure_filler};
-pub(crate) use simple_ja::take_last_split_log;
 pub use preset::{SubtitleLineBudget, subtitle_line_budget};
+pub(crate) use simple_ja::take_last_split_log;
 pub use types::{
     BoundaryDecisionKind, SentenceBoundaryRequest, SourceSentence,
     SourceSentenceStep2 as SourceSentences,
