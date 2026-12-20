@@ -29,6 +29,12 @@ const MEDIUM_PAUSE_SEC: f64 = 0.45;
 const STARTER_PAUSE_SEC: f64 = 2.0;
 const ORPHAN_GAP_SEC: f64 = 2.5;
 const MIN_FOLD_SIDE_CHARS: usize = 3;
+const SAFE_CHUNK_PUNCT_MIN_CHARS: usize = 32;
+const SAFE_CHUNK_PUNCT_PAUSE_SEC: f64 = 1.0;
+const SAFE_CHUNK_UNPUNCT_MAX_CHARS: usize = 120;
+const INTRA_CUE_DRIFT_GAP_SEC: f64 = 2.5;
+const INTRA_CUE_SHORT_ISLAND_GAP_SEC: f64 = 1.8;
+const INTRA_CUE_SHORT_ISLAND_MAX_CHARS: usize = 3;
 
 static LAST_SPLIT_LOG: Mutex<Option<String>> = Mutex::new(None);
 
@@ -87,6 +93,7 @@ struct CueSegment {
 struct DriftReport {
     clamped: usize,
     snapped: usize,
+    compacted: usize,
     logs: Vec<String>,
 }
 
@@ -99,40 +106,45 @@ pub(super) fn build_simple_neural_ja_sentences(
         return Err("words is empty".to_string());
     }
 
-    let drift_report = repair_alignment_drift(&mut words, &request.vad_speech_segments);
+    let mut drift_report = repair_alignment_drift(&mut words, &request.vad_speech_segments);
 
-    let chars = build_char_timings(&words);
+    let mut chars = build_char_timings(&words);
     if chars.is_empty() {
         return Err("words is empty".to_string());
     }
 
+    let budoux_cuts = compute_global_budoux_cuts(&chars);
     let pause_split_sec = if request.vad_refine {
         tuning.vad_refine_gap_split_sec
     } else {
         f64::INFINITY
     };
-    let pause_chunks = split_pause_chunks(&chars, pause_split_sec);
+    let safe_chunks = split_safe_chunks(
+        &chars,
+        &budoux_cuts,
+        pause_split_sec,
+        tuning.sat_ignore_asr_punct,
+    );
     let preset = subtitle_length_preset_from_id(&request.subtitle_length_preset);
     let max_chars = max_chars_for_preset(preset);
     let sat_model = sat::load_cached_sat_model(tuning);
-    let chunk_total = pause_chunks.len();
 
-    let mut segments: Vec<CueSegment> = pause_chunks
+    let mut segments: Vec<CueSegment> = safe_chunks
         .par_iter()
-        .enumerate()
-        .flat_map(|(chunk_idx, &(c_start, c_end))| {
-            let mut segs = segment_pause_chunk(
+        .flat_map(|&(c_start, c_end, tail_reason)| {
+            let mut segs = segment_safe_chunk(
                 &chars[c_start..c_end],
                 c_start,
+                &budoux_cuts,
+                pause_split_sec,
                 sat_model.as_deref(),
                 tuning,
                 max_chars,
             );
-            if chunk_idx + 1 < chunk_total
+            if let Some(reason) = tail_reason
                 && let Some(last) = segs.last_mut()
             {
-                let gap = chars[c_end - 1].gap_after;
-                last.cut_after = Some(CutReason::Pause { gap });
+                last.cut_after = Some(reason);
             }
             segs
         })
@@ -141,6 +153,8 @@ pub(super) fn build_simple_neural_ja_sentences(
     if let Some(last) = segments.last_mut() {
         last.cut_after = None;
     }
+
+    compact_intra_cue_drift(&mut chars, &segments, &mut drift_report);
 
     let cue_ranges: Vec<(usize, usize)> = segments.iter().map(|s| (s.start, s.end)).collect();
     let (out_words, spans) = rebuild_words_and_spans(&chars, &cue_ranges);
@@ -615,30 +629,262 @@ fn build_char_timings(words: &[WordTokenDto]) -> Vec<CharTiming> {
     out
 }
 
-fn split_pause_chunks(chars: &[CharTiming], pause_split_sec: f64) -> Vec<(usize, usize)> {
+fn compute_global_budoux_cuts(chars: &[CharTiming]) -> HashSet<usize> {
+    let mut text = String::with_capacity(chars.len() * 3);
+    let mut byte_to_char = HashMap::with_capacity(chars.len() + 1);
+    for (idx, item) in chars.iter().enumerate() {
+        byte_to_char.insert(text.len(), idx);
+        text.push(item.ch);
+    }
+    budoux::ja_boundaries(&text)
+        .into_iter()
+        .filter_map(|b| byte_to_char.get(&b).copied())
+        .filter(|&k| k > 0 && k < chars.len())
+        .collect()
+}
+
+fn is_standalone_short_ja_left(s: &str) -> bool {
+    matches!(
+        strip_token(s),
+        "うん"
+            | "はい"
+            | "ええ"
+            | "ああ"
+            | "あら"
+            | "ほら"
+            | "もう"
+            | "いや"
+            | "あっ"
+            | "えっ"
+            | "うっ"
+            | "まあ"
+            | "そう"
+            | "おっ"
+            | "わあ"
+            | "だめ"
+            | "やだ"
+            | "ねえ"
+            | "ねぇ"
+            | "なあ"
+            | "なぁ"
+            | "でも"
+            | "ただ"
+            | "ほい"
+    )
+}
+
+fn is_bound_tail_after_cut(chars: &[CharTiming], pos: usize) -> bool {
+    if pos >= chars.len() {
+        return false;
+    }
+    let mut before_punct = String::new();
+    for item in chars[pos..].iter().take(8) {
+        if item.ch.is_whitespace() {
+            continue;
+        }
+        if is_terminal_punct_char(item.ch)
+            || matches!(item.ch, '、' | ',' | '，' | '…' | '・')
+            || is_closing_punctuation(item.ch)
+        {
+            break;
+        }
+        before_punct.push(item.ch);
+    }
+    if before_punct.is_empty() {
+        return true;
+    }
+    if matches!(
+        before_punct.as_str(),
+        "ね" | "よ"
+            | "か"
+            | "の"
+            | "わ"
+            | "さ"
+            | "ぞ"
+            | "ぜ"
+            | "な"
+            | "が"
+            | "を"
+            | "に"
+            | "へ"
+            | "と"
+            | "で"
+            | "や"
+            | "は"
+            | "も"
+            | "て"
+            | "た"
+            | "だ"
+            | "ます"
+            | "です"
+            | "さん"
+            | "ちゃん"
+            | "くん"
+            | "様"
+            | "君"
+    ) {
+        return true;
+    }
+    if before_punct.starts_with("ますます") {
+        return false;
+    }
+    const BOUND_PREFIXES: &[&str] = &[
+        "ません",
+        "ました",
+        "でした",
+        "します",
+        "しました",
+        "しません",
+        "ちゃう",
+        "ちゃった",
+        "じゃった",
+        "なっちゃ",
+        "なくなっ",
+        "ないよ",
+        "ないと",
+        "ないの",
+        "ないね",
+        "ないか",
+        "ている",
+        "てる",
+        "てた",
+        "てない",
+        "ないで",
+        "ですね",
+        "ですよ",
+        "ですか",
+        "ますね",
+        "ますよ",
+        "ますか",
+        "さん",
+        "ちゃん",
+        "くん",
+    ];
+    BOUND_PREFIXES
+        .iter()
+        .any(|prefix| before_punct.starts_with(prefix))
+        || (before_punct.starts_with("ます") && before_punct.chars().count() <= 3)
+        || (before_punct.starts_with("です") && before_punct.chars().count() <= 3)
+}
+
+fn is_kimochi_ii_split(chars: &[CharTiming], k: usize) -> bool {
+    let cut = k + 1;
+    if cut >= chars.len() {
+        return false;
+    }
+    let left_tail: String = chars[..cut]
+        .iter()
+        .rev()
+        .filter(|c| !c.ch.is_whitespace())
+        .take(3)
+        .map(|c| c.ch)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if !left_tail.ends_with("気持ち") {
+        return false;
+    }
+    let right_head: String = chars[cut..]
+        .iter()
+        .filter(|c| !c.ch.is_whitespace())
+        .take(2)
+        .map(|c| c.ch)
+        .collect();
+    right_head == "いい"
+}
+
+fn is_safe_pause_boundary(
+    chars: &[CharTiming],
+    global_offset: usize,
+    budoux_cuts: &HashSet<usize>,
+    k: usize,
+    left_floor: usize,
+) -> bool {
+    let cut = k + 1;
+    if cut >= chars.len() {
+        return false;
+    }
+    if is_terminal_punct_boundary(chars, k) {
+        return true;
+    }
+    let left_ch = chars[k].ch;
+    let right_ch = chars[cut].ch;
+    if is_opening_punctuation(left_ch)
+        || is_line_start_forbidden_char(right_ch)
+        || matches!(left_ch, 'っ' | 'ッ')
+    {
+        return false;
+    }
+    let is_comma_or_ws = matches!(left_ch, '、' | ',' | '，') || left_ch.is_whitespace();
+    let is_budoux = budoux_cuts.contains(&(global_offset + cut));
+    if !is_budoux && !is_comma_or_ws {
+        return false;
+    }
+    if is_bound_tail_after_cut(chars, cut) || is_kimochi_ii_split(chars, k) {
+        return false;
+    }
+    if !is_comma_or_ws {
+        let left_text: String = chars[left_floor..cut]
+            .iter()
+            .filter(|c| !c.ch.is_whitespace())
+            .map(|c| c.ch)
+            .collect();
+        let left_len = left_text.chars().count();
+        if left_len <= 2 && !is_standalone_short_ja_left(&left_text) {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_safe_chunks(
+    chars: &[CharTiming],
+    budoux_cuts: &HashSet<usize>,
+    pause_split_sec: f64,
+    ignore_asr_punct: bool,
+) -> Vec<(usize, usize, Option<CutReason>)> {
     if chars.is_empty() {
         return Vec::new();
     }
     let mut chunks = Vec::new();
     let mut start = 0usize;
     for i in 0..chars.len().saturating_sub(1) {
-        if chars[i].gap_after >= pause_split_sec
-            && !is_line_start_forbidden_char(chars[i + 1].ch)
-            && !is_opening_punctuation(chars[i].ch)
+        let chunk_len = i + 1 - start;
+        if !ignore_asr_punct && is_terminal_punct_boundary(chars, i) {
+            if chunk_len >= SAFE_CHUNK_PUNCT_MIN_CHARS
+                || chars[i].gap_after >= SAFE_CHUNK_PUNCT_PAUSE_SEC
+            {
+                chunks.push((start, i + 1, Some(CutReason::Punct { ch: chars[i].ch })));
+                start = i + 1;
+            }
+            continue;
+        }
+        if chunk_len >= SAFE_CHUNK_UNPUNCT_MAX_CHARS
+            && chars[i].gap_after >= pause_split_sec
+            && is_safe_pause_boundary(chars, 0, budoux_cuts, i, start)
         {
-            chunks.push((start, i + 1));
+            chunks.push((
+                start,
+                i + 1,
+                Some(CutReason::Pause {
+                    gap: chars[i].gap_after,
+                }),
+            ));
             start = i + 1;
         }
     }
     if start < chars.len() {
-        chunks.push((start, chars.len()));
+        chunks.push((start, chars.len(), None));
     }
     chunks
 }
 
-fn segment_pause_chunk(
+fn segment_safe_chunk(
     chunk: &[CharTiming],
     global_offset: usize,
+    budoux_cuts: &HashSet<usize>,
+    pause_split_sec: f64,
     sat_model: Option<&sat::SatModel>,
     tuning: &TuningConfig,
     max_chars: usize,
@@ -665,14 +911,23 @@ fn segment_pause_chunk(
         HashMap::new()
     };
 
-    segment_chunk_with_probs(chunk, &end_bytes, &end_probs, tuning, max_chars)
-        .into_iter()
-        .map(|seg| CueSegment {
-            start: global_offset + seg.start,
-            end: global_offset + seg.end,
-            cut_after: seg.cut_after,
-        })
-        .collect()
+    segment_chunk_with_probs(
+        chunk,
+        global_offset,
+        budoux_cuts,
+        pause_split_sec,
+        &end_bytes,
+        &end_probs,
+        tuning,
+        max_chars,
+    )
+    .into_iter()
+    .map(|seg| CueSegment {
+        start: global_offset + seg.start,
+        end: global_offset + seg.end,
+        cut_after: seg.cut_after,
+    })
+    .collect()
 }
 
 fn starts_with_standalone_ja_starter(chunk: &[CharTiming], pos: usize) -> bool {
@@ -704,8 +959,12 @@ fn chars_to_string(slice: &[CharTiming]) -> String {
     slice.iter().map(|c| c.ch).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn segment_chunk_with_probs(
     chunk: &[CharTiming],
+    global_offset: usize,
+    budoux_cuts: &HashSet<usize>,
+    pause_split_sec: f64,
     end_bytes: &[usize],
     end_probs: &HashMap<usize, f32>,
     tuning: &TuningConfig,
@@ -718,46 +977,74 @@ fn segment_chunk_with_probs(
 
     let threshold = tuning.sat_threshold;
     let mut cut_map: HashMap<usize, CutReason> = HashMap::new();
+    let mut last_cut = 0usize;
 
     for k in 0..n.saturating_sub(1) {
         if !tuning.sat_ignore_asr_punct && is_terminal_punct_boundary(chunk, k) {
+            let cut = k + 1;
             cut_map
-                .entry(k + 1)
+                .entry(cut)
                 .or_insert(CutReason::Punct { ch: chunk[k].ch });
+            last_cut = last_cut.max(cut);
             continue;
         }
 
         let gap = chunk[k].gap_after;
+        let prob = end_probs.get(&end_bytes[k]).copied().unwrap_or(0.0);
+        if prob > 0.0 {
+            let eff_threshold = if gap >= STARTER_PAUSE_SEC {
+                (threshold * 0.25).max(0.05)
+            } else if gap >= STRONG_PAUSE_SEC {
+                (threshold * 0.32).max(0.06)
+            } else if gap >= MEDIUM_PAUSE_SEC {
+                (threshold * 0.65).max(0.12)
+            } else {
+                threshold
+            };
+            if prob >= eff_threshold
+                && let Some(cut) = resolve_char_cut(chunk, k)
+            {
+                let cut_k = cut - 1;
+                let pause_boosted = prob < threshold;
+                let blocked_mid_word = is_kimochi_ii_split(chunk, cut_k)
+                    || (pause_boosted
+                        && !is_safe_pause_boundary(
+                            chunk,
+                            global_offset,
+                            budoux_cuts,
+                            cut_k,
+                            last_cut,
+                        ));
+                if !blocked_mid_word {
+                    cut_map.entry(cut).or_insert(CutReason::Sat {
+                        prob,
+                        threshold: eff_threshold,
+                        gap,
+                    });
+                    last_cut = last_cut.max(cut);
+                    continue;
+                }
+            }
+        }
+
         if gap >= STARTER_PAUSE_SEC
-            && !is_opening_punctuation(chunk[k].ch)
-            && !is_line_start_forbidden_char(chunk[k + 1].ch)
             && starts_with_standalone_ja_starter(chunk, k + 1)
+            && is_safe_pause_boundary(chunk, global_offset, budoux_cuts, k, last_cut)
         {
+            let cut = k + 1;
             cut_map
-                .entry(k + 1)
+                .entry(cut)
                 .or_insert(CutReason::StarterPause { gap });
+            last_cut = last_cut.max(cut);
             continue;
         }
 
-        let prob = end_probs.get(&end_bytes[k]).copied().unwrap_or(0.0);
-        if prob <= 0.0 {
-            continue;
-        }
-        let eff_threshold = if gap >= STRONG_PAUSE_SEC {
-            (threshold * 0.32).max(0.06)
-        } else if gap >= MEDIUM_PAUSE_SEC {
-            (threshold * 0.65).max(0.12)
-        } else {
-            threshold
-        };
-        if prob >= eff_threshold
-            && let Some(cut) = resolve_char_cut(chunk, k)
+        if gap >= pause_split_sec
+            && is_safe_pause_boundary(chunk, global_offset, budoux_cuts, k, last_cut)
         {
-            cut_map.entry(cut).or_insert(CutReason::Sat {
-                prob,
-                threshold: eff_threshold,
-                gap,
-            });
+            let cut = k + 1;
+            cut_map.entry(cut).or_insert(CutReason::Pause { gap });
+            last_cut = last_cut.max(cut);
         }
     }
 
@@ -869,7 +1156,8 @@ fn pick_best_fold_cut(
         let gap = left_item.gap_after;
         let is_budoux = budoux_cuts.contains(&k);
         let is_comma = matches!(left_ch, '、' | ',' | '，');
-        let is_pause = gap >= 0.35;
+        let is_safe_for_pause = is_budoux || is_comma;
+        let is_pause = is_safe_for_pause && gap >= 0.35;
         let sat_prob = ctx
             .end_probs
             .get(&ctx.end_bytes[start + k - 1])
@@ -879,7 +1167,16 @@ fn pick_best_fold_cut(
         if !is_budoux && !is_pause && !is_comma && sat_prob < 0.08 {
             continue;
         }
-        if is_opening_punctuation(left_ch) || is_line_start_forbidden_char(right_ch) {
+        if is_opening_punctuation(left_ch)
+            || is_line_start_forbidden_char(right_ch)
+            || matches!(left_ch, 'っ' | 'ッ')
+        {
+            continue;
+        }
+        if !is_comma
+            && (is_kimochi_ii_split(chunk, start + k - 1)
+                || is_bound_tail_after_cut(chunk, start + k))
+        {
             continue;
         }
         if !is_budoux && !is_pause && is_protected_compound_boundary(left_ch, right_ch) {
@@ -890,12 +1187,14 @@ fn pick_best_fold_cut(
         if is_budoux {
             score += 1.0;
         }
-        if gap >= 0.7 {
-            score += 2.2;
-        } else if gap >= 0.35 {
-            score += 1.4;
-        } else if gap >= 0.15 {
-            score += 0.4;
+        if is_safe_for_pause {
+            if gap >= 0.7 {
+                score += 2.2;
+            } else if gap >= 0.35 {
+                score += 1.4;
+            } else if gap >= 0.15 {
+                score += 0.4;
+            }
         }
         if is_comma {
             score += 0.8;
@@ -993,6 +1292,172 @@ fn fallback_hard_cut(chunk: &[CharTiming], start: usize, end: usize, max_chars: 
     k
 }
 
+fn island_content_weight(slice: &[CharTiming]) -> usize {
+    let raw: String = slice
+        .iter()
+        .map(|c| c.ch)
+        .filter(|c| {
+            !c.is_whitespace()
+                && !is_terminal_punct_char(*c)
+                && !is_closing_punctuation(*c)
+                && !is_opening_punctuation(*c)
+                && !matches!(*c, '、' | ',' | '，' | '…' | '・' | '.')
+        })
+        .collect();
+    if raw.is_empty() || is_ja_pure_filler(&raw) {
+        return 0;
+    }
+    let chars_vec: Vec<char> = raw.chars().collect();
+    let mut skip = 0usize;
+    if chars_vec.len() >= 2 && chars_vec[0] == 'あ' && chars_vec[1] == 'あ' {
+        while skip < chars_vec.len() && matches!(chars_vec[skip], 'あ' | 'ぁ' | 'っ' | 'ー') {
+            skip += 1;
+        }
+    }
+    chars_vec.len().saturating_sub(skip)
+}
+
+fn compact_intra_cue_drift(
+    chars: &mut [CharTiming],
+    segments: &[CueSegment],
+    report: &mut DriftReport,
+) {
+    let total = chars.len();
+    for seg in segments {
+        if seg.end <= seg.start + 1 || seg.end > total {
+            continue;
+        }
+        let mut islands: Vec<(usize, usize)> = Vec::new();
+        let mut island_start = seg.start;
+        let mut max_gap = 0.0f64;
+        for i in seg.start..(seg.end - 1) {
+            let gap = chars[i].gap_after;
+            if gap >= INTRA_CUE_SHORT_ISLAND_GAP_SEC {
+                max_gap = max_gap.max(gap);
+                islands.push((island_start, i + 1));
+                island_start = i + 1;
+            }
+        }
+        if islands.is_empty() {
+            continue;
+        }
+        islands.push((island_start, seg.end));
+
+        let min_weight = islands
+            .iter()
+            .map(|&(s, e)| island_content_weight(&chars[s..e]))
+            .min()
+            .unwrap_or(0);
+        if max_gap < INTRA_CUE_DRIFT_GAP_SEC && min_weight > INTRA_CUE_SHORT_ISLAND_MAX_CHARS {
+            continue;
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_key = (0usize, 0usize, 0u64);
+        for (idx, &(s, e)) in islands.iter().enumerate() {
+            let weight = island_content_weight(&chars[s..e]);
+            let raw_len = chars[s..e]
+                .iter()
+                .filter(|c| !c.ch.is_whitespace())
+                .count();
+            let dur_ms = if chars[s].start.is_finite() && chars[e - 1].end.is_finite() {
+                ((chars[e - 1].end - chars[s].start).max(0.0) * 1000.0) as u64
+            } else {
+                0
+            };
+            let key = (weight, raw_len, dur_ms);
+            if key > best_key {
+                best_key = key;
+                best_idx = idx;
+            }
+        }
+
+        let (anchor_s, anchor_e) = islands[best_idx];
+        let anchor_start_ts = chars[anchor_s].start;
+        let anchor_end_ts = chars[anchor_e - 1].end;
+        if !anchor_start_ts.is_finite()
+            || !anchor_end_ts.is_finite()
+            || anchor_end_ts < anchor_start_ts
+        {
+            continue;
+        }
+
+        let old_s = chars[seg.start].start;
+        let old_e = chars[seg.end - 1].end;
+
+        if anchor_s > seg.start {
+            let prev_end = if seg.start > 0 && chars[seg.start - 1].end.is_finite() {
+                chars[seg.start - 1].end
+            } else {
+                0.0
+            };
+            let floor = prev_end.min(anchor_start_ts);
+            let count = anchor_s - seg.start;
+            let desired = (count as f64 * 0.14).clamp(0.14, 1.8);
+            let used = desired.min((anchor_start_ts - floor).max(0.0));
+            let start_cursor = anchor_start_ts - used;
+            let step = used / count as f64;
+            for offset in 0..count {
+                let idx = seg.start + offset;
+                chars[idx].start = start_cursor + step * offset as f64;
+                chars[idx].end = if offset + 1 == count {
+                    anchor_start_ts
+                } else {
+                    start_cursor + step * (offset + 1) as f64
+                };
+                chars[idx].gap_after = 0.0;
+            }
+        }
+
+        if anchor_e < seg.end {
+            let next_start = if seg.end < total && chars[seg.end].start.is_finite() {
+                chars[seg.end].start
+            } else {
+                f64::INFINITY
+            };
+            let ceil = next_start.max(anchor_end_ts);
+            let count = seg.end - anchor_e;
+            let desired = (count as f64 * 0.14).clamp(0.14, 1.8);
+            let used = desired.min((ceil - anchor_end_ts).max(0.0));
+            let step = used / count as f64;
+            chars[anchor_e - 1].gap_after = 0.0;
+            for offset in 0..count {
+                let idx = anchor_e + offset;
+                chars[idx].start = anchor_end_ts + step * offset as f64;
+                chars[idx].end = anchor_end_ts + step * (offset + 1) as f64;
+                if offset + 1 < count {
+                    chars[idx].gap_after = 0.0;
+                }
+            }
+        }
+
+        if seg.start > 0
+            && chars[seg.start - 1].end.is_finite()
+            && chars[seg.start].start.is_finite()
+        {
+            chars[seg.start - 1].gap_after =
+                (chars[seg.start].start - chars[seg.start - 1].end).max(0.0);
+        }
+        if seg.end < total
+            && chars[seg.end - 1].end.is_finite()
+            && chars[seg.end].start.is_finite()
+        {
+            chars[seg.end - 1].gap_after =
+                (chars[seg.end].start - chars[seg.end - 1].end).max(0.0);
+        }
+
+        let new_s = chars[seg.start].start;
+        let new_e = chars[seg.end - 1].end;
+        let text = chars_to_string(&chars[seg.start..seg.end]);
+        report.compacted += 1;
+        report.logs.push(format!(
+            "[DRIFT] compact: '{text}' {old_s:.2}-{old_e:.2}s ({:.2}s) -> {new_s:.2}-{new_e:.2}s ({:.2}s)",
+            (old_e - old_s).max(0.0),
+            (new_e - new_s).max(0.0),
+        ));
+    }
+}
+
 fn emit_split_log(
     media_path: &str,
     chars: &[CharTiming],
@@ -1021,8 +1486,8 @@ fn emit_split_log(
     }
 
     let summary = format!(
-        "simple_ja: cues={cue_count} pause={pause_n} punct={punct_n} sat={sat_n} starter={starter_n} budoux={budoux_n} fallback={hard_n} drift_clamped={} drift_snapped={}",
-        drift.clamped, drift.snapped
+        "simple_ja: cues={cue_count} pause={pause_n} punct={punct_n} sat={sat_n} starter={starter_n} budoux={budoux_n} fallback={hard_n} drift_clamped={} drift_snapped={} drift_compacted={}",
+        drift.clamped, drift.snapped, drift.compacted
     );
     trace_log(&summary);
 
@@ -1232,6 +1697,7 @@ mod tests {
             wt("お父さん", 94.30, 95.23),
         ];
         let chars = build_char_timings(&words);
+        let budoux_cuts = compute_global_budoux_cuts(&chars);
         let mut text = String::new();
         let mut end_bytes = Vec::new();
         for c in &chars {
@@ -1240,7 +1706,16 @@ mod tests {
         }
         let probs = HashMap::new();
         let tuning = TuningConfig::default();
-        let segs = segment_chunk_with_probs(&chars, &end_bytes, &probs, &tuning, 24);
+        let segs = segment_chunk_with_probs(
+            &chars,
+            0,
+            &budoux_cuts,
+            3.0,
+            &end_bytes,
+            &probs,
+            &tuning,
+            24,
+        );
         assert_eq!(segs.len(), 2);
         let first: String = chars[segs[0].start..segs[0].end]
             .iter()
@@ -1275,6 +1750,7 @@ mod tests {
             wt("の。", 2.6, 2.8),
         ];
         let chars = build_char_timings(&words);
+        let budoux_cuts = compute_global_budoux_cuts(&chars);
         let mut text = String::new();
         let mut end_bytes = Vec::new();
         for c in &chars {
@@ -1283,7 +1759,16 @@ mod tests {
         }
         let probs = HashMap::new();
         let tuning = TuningConfig::default();
-        let segs = segment_chunk_with_probs(&chars, &end_bytes, &probs, &tuning, 24);
+        let segs = segment_chunk_with_probs(
+            &chars,
+            0,
+            &budoux_cuts,
+            3.0,
+            &end_bytes,
+            &probs,
+            &tuning,
+            24,
+        );
         assert_eq!(segs.len(), 2);
         let first: String = chars[segs[0].start..segs[0].end]
             .iter()
@@ -1341,5 +1826,146 @@ mod tests {
         assert_eq!(out.translation_sentences.len(), 1);
         let got = out.translation_sentences[0].text.as_str();
         assert_eq!(got, "先っぽから何か出てきたわよ");
+    }
+
+    #[test]
+    fn word_protected_pause_prevents_mid_word_splits_and_compacts_drift() {
+        use crate::sentence_boundary::build_source_sentences_from_words_with_tuning;
+
+        let req = SentenceBoundaryRequest {
+            task_id: "test-drift".to_string(),
+            media_path: "test.wav".to_string(),
+            source_lang: "ja".to_string(),
+            subtitle_length_preset: "standard".to_string(),
+            words: vec![
+                wt("お", 10.00, 10.08),
+                wt("い", 16.56, 16.64),
+                wt("しい?", 16.88, 17.04),
+                wt("すいません、", 30.00, 30.50),
+                wt("突", 30.60, 30.80),
+                wt("然", 30.80, 30.90),
+                wt("失", 30.98, 31.46),
+                wt("礼", 35.30, 35.38),
+                wt("します。", 38.66, 38.90),
+                wt("イ", 50.00, 50.24),
+                wt("ケ", 53.28, 53.44),
+                wt("メ", 56.96, 57.04),
+                wt("ンだと思います。", 57.04, 58.10),
+                wt("大", 70.00, 70.20),
+                wt("丈夫", 70.20, 70.50),
+                wt("かも", 70.50, 70.80),
+                wt("しれ", 70.80, 71.10),
+                wt("ない", 71.10, 71.40),
+                wt("です", 71.40, 71.80),
+                wt("よ。", 89.96, 90.12),
+                wt("気持ち", 100.00, 100.40),
+                wt("いい。", 105.68, 105.98),
+            ],
+            vad_speech_segments: vec![(0.0, 120.0)],
+            vad_refine: true,
+        };
+        let tuning = TuningConfig {
+            simple_neural_ja: true,
+            use_sat: false,
+            vad_refine_gap_split_sec: 3.0,
+            ..TuningConfig::default()
+        };
+        let out = build_source_sentences_from_words_with_tuning(req, &tuning).unwrap();
+        let texts: Vec<&str> = out
+            .translation_sentences
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let expected = vec![
+            "おいしい?",
+            "すいません、突然失礼します。",
+            "イケメンだと思います。",
+            "大丈夫かもしれないですよ。",
+            "気持ちいい。",
+        ];
+        assert_eq!(texts, expected);
+        for sent in &out.translation_sentences {
+            let dur = sent.end - sent.start;
+            assert!(
+                dur <= 3.5,
+                "intra-cue drift must be compacted for '{}': {dur:.2}s",
+                sent.text
+            );
+        }
+    }
+
+    #[test]
+    fn safe_pause_still_splits_distinct_unpunctuated_clauses() {
+        use crate::sentence_boundary::build_source_sentences_from_words_with_tuning;
+
+        let req = SentenceBoundaryRequest {
+            task_id: "test-pause".to_string(),
+            media_path: "test.wav".to_string(),
+            source_lang: "ja".to_string(),
+            subtitle_length_preset: "standard".to_string(),
+            words: vec![
+                wt("よろしくお願い", 1.00, 1.80),
+                wt("します", 1.80, 2.20),
+                wt("いただきます。", 15.15, 16.00),
+            ],
+            vad_speech_segments: vec![(0.0, 20.0)],
+            vad_refine: true,
+        };
+        let tuning = TuningConfig {
+            simple_neural_ja: true,
+            use_sat: false,
+            vad_refine_gap_split_sec: 3.0,
+            ..TuningConfig::default()
+        };
+        let out = build_source_sentences_from_words_with_tuning(req, &tuning).unwrap();
+        let texts: Vec<&str> = out
+            .translation_sentences
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let expected = vec!["よろしくお願いします", "いただきます。"];
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn budoux_fold_ignores_mid_word_drift_gap_and_folds_at_comma() {
+        use crate::sentence_boundary::build_source_sentences_from_words_with_tuning;
+
+        let req = SentenceBoundaryRequest {
+            task_id: "test-fold-drift".to_string(),
+            media_path: "test.wav".to_string(),
+            source_lang: "ja".to_string(),
+            subtitle_length_preset: "standard".to_string(),
+            words: vec![
+                wt("来て、", 10.0, 10.5),
+                wt("私に一番最初にちょうだい、", 10.5, 12.5),
+                wt("もう我慢でき", 12.5, 13.5),
+                wt("なくなっちゃった。", 39.45, 40.5),
+            ],
+            vad_speech_segments: vec![(0.0, 45.0)],
+            vad_refine: true,
+        };
+        let tuning = TuningConfig {
+            simple_neural_ja: true,
+            use_sat: false,
+            vad_refine_gap_split_sec: 3.0,
+            ..TuningConfig::default()
+        };
+        let out = build_source_sentences_from_words_with_tuning(req, &tuning).unwrap();
+        let texts: Vec<&str> = out
+            .translation_sentences
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let expected = vec![
+            "来て、私に一番最初にちょうだい、",
+            "もう我慢できなくなっちゃった。",
+        ];
+        assert_eq!(texts, expected);
+        let second_dur = out.translation_sentences[1].end - out.translation_sentences[1].start;
+        assert!(
+            second_dur <= 3.5,
+            "second cue drift must be compacted: {second_dur:.2}s"
+        );
     }
 }
