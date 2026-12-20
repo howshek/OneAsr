@@ -544,10 +544,7 @@ where
                 recover_low_density_by_splitting(decode, lo, hi, speech_segments, depth - 1)
         {
             let orig_chars = alnum_char_count(&clean_asr_text(&report.text));
-            let sub_chars: usize = sub_parts
-                .iter()
-                .map(|(_, _, t)| alnum_char_count(t))
-                .sum();
+            let sub_chars: usize = sub_parts.iter().map(|(_, _, t)| alnum_char_count(t)).sum();
             if sub_chars > orig_chars + 4 {
                 out.extend(sub_parts);
                 continue;
@@ -1675,7 +1672,11 @@ impl<'a> Pipeline<'a> {
                     Ok(report)
                         if degenerate_transcript(report)
                             || (vad.vad_refine
-                                && is_low_density_blackout(report, chunk, &vad.speech_segments)) =>
+                                && is_low_density_blackout(
+                                    report,
+                                    chunk,
+                                    &vad.speech_segments,
+                                )) =>
                     {
                         let had_context = contexts[at].is_some_and(|c| !c.is_empty());
                         ChunkOutcome::Repair(report.clone(), had_context)

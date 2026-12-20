@@ -38,7 +38,7 @@ struct CharTiming {
     orig_word_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum CutReason {
     Pause { gap: f64 },
     Punct { ch: char },
