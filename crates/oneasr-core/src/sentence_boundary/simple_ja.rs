@@ -1330,9 +1330,10 @@ fn compact_intra_cue_drift(
         let mut islands: Vec<(usize, usize)> = Vec::new();
         let mut island_start = seg.start;
         let mut max_gap = 0.0f64;
-        for i in seg.start..(seg.end - 1) {
-            let gap = chars[i].gap_after;
+        for (offset, item) in chars[seg.start..(seg.end - 1)].iter().enumerate() {
+            let gap = item.gap_after;
             if gap >= INTRA_CUE_SHORT_ISLAND_GAP_SEC {
+                let i = seg.start + offset;
                 max_gap = max_gap.max(gap);
                 islands.push((island_start, i + 1));
                 island_start = i + 1;
