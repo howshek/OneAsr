@@ -1672,6 +1672,7 @@ impl<'a> Pipeline<'a> {
                     Ok(report)
                         if degenerate_transcript(report)
                             || (vad.vad_refine
+                                && self.settings.tuning.vad_retry_low_density_chunks
                                 && is_low_density_blackout(
                                     report,
                                     chunk,
@@ -1990,7 +1991,9 @@ impl<'a> Pipeline<'a> {
                     i18n::asr_span_incomplete(chunk.start as f64, chunk.end as f64),
                 ),
             );
-        } else if is_low_density_blackout(&report, chunk, speech_segments) {
+        } else if self.settings.tuning.vad_retry_low_density_chunks
+            && is_low_density_blackout(&report, chunk, speech_segments)
+        {
             let chunk_tmp = conv.chunk_tmp();
             let decode_span = |lo: f32, hi: f32| -> Result<Transcript, AsrError> {
                 slice_wav(&conv.wav_path, lo, hi, &chunk_tmp)?;

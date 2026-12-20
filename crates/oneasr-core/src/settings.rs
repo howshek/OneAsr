@@ -62,6 +62,9 @@ pub struct TuningConfig {
     #[serde(default)]
     pub vad_disable_silence_splice: bool,
 
+    #[serde(default)]
+    pub vad_retry_low_density_chunks: bool,
+
     #[serde(default = "default_vad_refine_pad_sec")]
     pub vad_refine_pad_sec: f64,
 
@@ -191,6 +194,7 @@ impl Default for TuningConfig {
             vad_refine_merge_gap_sec: default_vad_refine_merge_gap_sec(),
             vad_refine_break_gap_sec: default_vad_refine_break_gap_sec(),
             vad_disable_silence_splice: false,
+            vad_retry_low_density_chunks: false,
             vad_refine_pad_sec: default_vad_refine_pad_sec(),
             vad_refine_attach_sec: default_vad_refine_attach_sec(),
             vad_refine_gap_split_sec: default_vad_refine_gap_split_sec(),
