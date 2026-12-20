@@ -1123,9 +1123,9 @@ fn collapse_repeated_phrases(text: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         let mut matched: Option<(usize, usize)> = None;
-        for unit_len in 2..=6 {
+        for unit_len in 2..=24 {
             if i + unit_len * 3 > chars.len() {
-                continue;
+                break;
             }
             let unit = &chars[i..i + unit_len];
             if unit.iter().all(|&c| c == unit[0])

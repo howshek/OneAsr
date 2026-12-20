@@ -361,6 +361,9 @@ pub fn build_compression_map_with(
     segments: &[(f64, f64)],
     tuning: &TuningConfig,
 ) -> Option<CompressionMap> {
+    if tuning.vad_disable_silence_splice {
+        return None;
+    }
     let fragments = merge_close_segments(segments, tuning.vad_refine_merge_gap_sec);
     let pad = tuning.vad_refine_pad_sec;
     let mut orig_pieces: Vec<(f64, f64)> = Vec::new();
@@ -557,7 +560,7 @@ pub fn plan_chunks_refined_with(
             Some(c) => {
                 let gap = frag.0 - c.1;
                 let span = frag.1 - c.0;
-                if gap > REFINE_BREAK_GAP_SEC || span > f64::from(chunk_sec) {
+                if gap > tuning.vad_refine_break_gap_sec || span > f64::from(chunk_sec) {
                     push_padded_with(&mut chunks, c, pad);
                     cur = Some(frag);
                 } else {

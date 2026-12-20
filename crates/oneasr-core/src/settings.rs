@@ -32,6 +32,7 @@ pub const VAD_SPEECH_THRESHOLD_DEFAULT: f32 = 0.4;
 pub const VAD_MIN_SILENCE_FRAME_DEFAULT: usize = 10;
 pub const VAD_MIN_SPEECH_FRAME_DEFAULT: usize = 20;
 pub const VAD_REFINE_MERGE_GAP_DEFAULT_SEC: f64 = 2.0;
+pub const VAD_REFINE_BREAK_GAP_DEFAULT_SEC: f64 = 5.0;
 pub const VAD_REFINE_PAD_DEFAULT_SEC: f64 = 0.4;
 pub const VAD_REFINE_ATTACH_DEFAULT_SEC: f64 = 1.0;
 pub const VAD_REFINE_GAP_SPLIT_DEFAULT_SEC: f64 = 2.0;
@@ -54,6 +55,12 @@ pub struct TuningConfig {
 
     #[serde(default = "default_vad_refine_merge_gap_sec")]
     pub vad_refine_merge_gap_sec: f64,
+
+    #[serde(default = "default_vad_refine_break_gap_sec")]
+    pub vad_refine_break_gap_sec: f64,
+
+    #[serde(default)]
+    pub vad_disable_silence_splice: bool,
 
     #[serde(default = "default_vad_refine_pad_sec")]
     pub vad_refine_pad_sec: f64,
@@ -102,6 +109,9 @@ pub struct TuningConfig {
 
     #[serde(default)]
     pub simple_neural_ja: bool,
+
+    #[serde(default)]
+    pub write_split_log: bool,
 }
 
 fn default_vad_speech_threshold() -> f32 {
@@ -118,6 +128,10 @@ fn default_vad_min_speech_frame() -> usize {
 
 fn default_vad_refine_merge_gap_sec() -> f64 {
     VAD_REFINE_MERGE_GAP_DEFAULT_SEC
+}
+
+fn default_vad_refine_break_gap_sec() -> f64 {
+    VAD_REFINE_BREAK_GAP_DEFAULT_SEC
 }
 
 fn default_vad_refine_pad_sec() -> f64 {
@@ -175,6 +189,8 @@ impl Default for TuningConfig {
             vad_min_silence_frame: default_vad_min_silence_frame(),
             vad_min_speech_frame: default_vad_min_speech_frame(),
             vad_refine_merge_gap_sec: default_vad_refine_merge_gap_sec(),
+            vad_refine_break_gap_sec: default_vad_refine_break_gap_sec(),
+            vad_disable_silence_splice: false,
             vad_refine_pad_sec: default_vad_refine_pad_sec(),
             vad_refine_attach_sec: default_vad_refine_attach_sec(),
             vad_refine_gap_split_sec: default_vad_refine_gap_split_sec(),
@@ -191,6 +207,7 @@ impl Default for TuningConfig {
             sat_pure_mode: default_sat_pure_mode(),
             sat_ignore_asr_punct: false,
             simple_neural_ja: false,
+            write_split_log: false,
         }
     }
 }
@@ -225,6 +242,12 @@ impl TuningConfig {
             self.vad_refine_merge_gap_sec,
             VAD_REFINE_MERGE_GAP_DEFAULT_SEC,
             0.2,
+            30.0,
+        );
+        self.vad_refine_break_gap_sec = clamp_f64_or(
+            self.vad_refine_break_gap_sec,
+            VAD_REFINE_BREAK_GAP_DEFAULT_SEC,
+            0.5,
             30.0,
         );
         self.vad_refine_pad_sec = clamp_f64_or(

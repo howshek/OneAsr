@@ -482,6 +482,85 @@ const MIN_SPLIT_SEC: f32 = 6.0;
 
 const MAX_SPLIT_DEPTH: u32 = 3;
 
+const LOW_DENSITY_MIN_CHUNK_SEC: f32 = 10.0;
+const LOW_DENSITY_MIN_VAD_SEC: f64 = 6.0;
+const LOW_DENSITY_CHARS_PER_SEC: f64 = 0.6;
+const LOW_DENSITY_SPLIT_DEPTH: u32 = 2;
+
+fn vad_speech_overlap_sec(chunk_start: f64, chunk_end: f64, segments: &[(f64, f64)]) -> f64 {
+    segments
+        .iter()
+        .map(|&(s, e)| (e.min(chunk_end) - s.max(chunk_start)).max(0.0))
+        .sum()
+}
+
+fn alnum_char_count(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+fn is_low_density_blackout(
+    report: &Transcript,
+    chunk: &vad::Chunk,
+    speech_segments: &[(f64, f64)],
+) -> bool {
+    if speech_segments.is_empty() || chunk.end - chunk.start < LOW_DENSITY_MIN_CHUNK_SEC {
+        return false;
+    }
+    let vad_sec = vad_speech_overlap_sec(
+        f64::from(chunk.start),
+        f64::from(chunk.end),
+        speech_segments,
+    );
+    if vad_sec < LOW_DENSITY_MIN_VAD_SEC {
+        return false;
+    }
+    let chars = alnum_char_count(&clean_asr_text(&report.text));
+    (chars as f64) / vad_sec < LOW_DENSITY_CHARS_PER_SEC
+}
+
+fn recover_low_density_by_splitting<F>(
+    decode: &F,
+    start: f32,
+    end: f32,
+    speech_segments: &[(f64, f64)],
+    depth: u32,
+) -> Option<Vec<(f32, f32, String)>>
+where
+    F: Fn(f32, f32) -> Result<Transcript, AsrError>,
+{
+    if depth == 0 || end - start < MIN_SPLIT_SEC {
+        return None;
+    }
+    let mid = 0.5 * (start + end);
+    let mut out = Vec::new();
+    for (lo, hi) in [(start, mid), (mid, end)] {
+        let sub_chunk = vad::Chunk { start: lo, end: hi };
+        let report = decode(lo, hi).ok()?;
+        let sub_bad = degenerate_transcript(&report)
+            || is_low_density_blackout(&report, &sub_chunk, speech_segments);
+        if sub_bad
+            && depth > 1
+            && let Some(sub_parts) =
+                recover_low_density_by_splitting(decode, lo, hi, speech_segments, depth - 1)
+        {
+            let orig_chars = alnum_char_count(&clean_asr_text(&report.text));
+            let sub_chars: usize = sub_parts
+                .iter()
+                .map(|(_, _, t)| alnum_char_count(t))
+                .sum();
+            if sub_chars > orig_chars + 4 {
+                out.extend(sub_parts);
+                continue;
+            }
+        }
+        let text = clean_asr_text(&report.text);
+        if !text.is_empty() {
+            out.push((lo, hi, text));
+        }
+    }
+    Some(out)
+}
+
 fn recover_by_splitting<F>(
     decode: &F,
     start: f32,
@@ -1593,7 +1672,11 @@ impl<'a> Pipeline<'a> {
                 let i = group[at];
                 let chunk = &vad.chunks[i];
                 slots[at] = Some(match result {
-                    Ok(report) if degenerate_transcript(report) => {
+                    Ok(report)
+                        if degenerate_transcript(report)
+                            || (vad.vad_refine
+                                && is_low_density_blackout(report, chunk, &vad.speech_segments)) =>
+                    {
                         let had_context = contexts[at].is_some_and(|c| !c.is_empty());
                         ChunkOutcome::Repair(report.clone(), had_context)
                     }
@@ -1651,6 +1734,7 @@ impl<'a> Pipeline<'a> {
                             i,
                             total,
                             &vad.chunks[i],
+                            &vad.speech_segments,
                             &force_lang,
                             report,
                             had_context,
@@ -1813,6 +1897,7 @@ impl<'a> Pipeline<'a> {
         i: usize,
         total: usize,
         chunk: &vad::Chunk,
+        speech_segments: &[(f64, f64)],
         force_lang: &str,
         mut report: Transcript,
         had_context: bool,
@@ -1904,6 +1989,61 @@ impl<'a> Pipeline<'a> {
                     i18n::asr_span_incomplete(chunk.start as f64, chunk.end as f64),
                 ),
             );
+        } else if is_low_density_blackout(&report, chunk, speech_segments) {
+            let chunk_tmp = conv.chunk_tmp();
+            let decode_span = |lo: f32, hi: f32| -> Result<Transcript, AsrError> {
+                slice_wav(&conv.wav_path, lo, hi, &chunk_tmp)?;
+                asr.transcribe(TranscribeRequest {
+                    wav: chunk_tmp.as_path(),
+                    language: force_lang,
+                    max_new_tokens: self.settings.max_new_tokens,
+                    context: None,
+                })
+                .map_err(|e| AsrError::TranscribeChunk(i + 1, e.message().to_string()))
+            };
+            let orig_chars = alnum_char_count(&text);
+            let vad_sec = vad_speech_overlap_sec(
+                f64::from(chunk.start),
+                f64::from(chunk.end),
+                speech_segments,
+            );
+            let recovered = recover_low_density_by_splitting(
+                &decode_span,
+                chunk.start,
+                chunk.end,
+                speech_segments,
+                LOW_DENSITY_SPLIT_DEPTH,
+            );
+            let _ = std::fs::remove_file(&chunk_tmp);
+            if let Some(parts) = recovered {
+                let split_chars: usize = parts.iter().map(|(_, _, p)| alnum_char_count(p)).sum();
+                if split_chars > orig_chars + 4 {
+                    trace_log(format!(
+                        "asr#{} low-density blackout ({vad_sec:.1}s vad, {orig_chars} chars) -> split recovered {split_chars} chars in {} piece(s)",
+                        i + 1,
+                        parts.len(),
+                    ));
+                    let segments: Vec<ChunkSegment> = parts
+                        .into_iter()
+                        .map(|(lo, hi, piece)| ChunkSegment {
+                            start: lo as f64,
+                            end: hi as f64,
+                            text: piece,
+                            lang: segment_lang(force_lang, &report),
+                            words: None,
+                        })
+                        .collect();
+                    work.commit_bytes(
+                        StageKey::chunk(i),
+                        &ChunkRecord {
+                            i,
+                            segments: segments.clone(),
+                        },
+                        producer,
+                    );
+                    return Ok(segments);
+                }
+            }
         }
 
         Ok(self.settle_chunk(work, producer, i, chunk, force_lang, &report, map))
