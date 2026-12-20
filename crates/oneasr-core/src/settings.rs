@@ -65,6 +65,9 @@ pub struct TuningConfig {
     #[serde(default)]
     pub vad_retry_low_density_chunks: bool,
 
+    #[serde(default)]
+    pub builtin_chunk_target_sec: u32,
+
     #[serde(default = "default_vad_refine_pad_sec")]
     pub vad_refine_pad_sec: f64,
 
@@ -195,6 +198,7 @@ impl Default for TuningConfig {
             vad_refine_break_gap_sec: default_vad_refine_break_gap_sec(),
             vad_disable_silence_splice: false,
             vad_retry_low_density_chunks: false,
+            builtin_chunk_target_sec: 0,
             vad_refine_pad_sec: default_vad_refine_pad_sec(),
             vad_refine_attach_sec: default_vad_refine_attach_sec(),
             vad_refine_gap_split_sec: default_vad_refine_gap_split_sec(),
@@ -254,6 +258,10 @@ impl TuningConfig {
             0.5,
             30.0,
         );
+        if self.builtin_chunk_target_sec > 0 {
+            let cap = self.builtin_chunk_target_sec;
+            self.builtin_chunk_target_sec = cap.clamp(10, CHUNK_TARGET_MAX_SEC);
+        }
         self.vad_refine_pad_sec = clamp_f64_or(
             self.vad_refine_pad_sec,
             VAD_REFINE_PAD_DEFAULT_SEC,
@@ -926,9 +934,15 @@ impl Settings {
     /// 外挂对齐器变慢或漂移。没有自带值的模型同样沿用全局值。
     pub fn chunk_target_seconds_of(&self, id: ModelId) -> u32 {
         match self.asr_timing_of(id) {
-            AsrTiming::Builtin => id
-                .chunk_target_sec()
-                .unwrap_or_else(|| self.chunk_target_seconds_clamped()),
+            AsrTiming::Builtin => {
+                let cap = self.tuning.builtin_chunk_target_sec;
+                if cap > 0 {
+                    cap.clamp(10, CHUNK_TARGET_MAX_SEC)
+                } else {
+                    id.chunk_target_sec()
+                        .unwrap_or_else(|| self.chunk_target_seconds_clamped())
+                }
+            }
             AsrTiming::Aligner(_) => self.chunk_target_seconds_clamped(),
         }
     }

@@ -518,13 +518,49 @@ fn is_low_density_blackout(
     (chars as f64) / vad_sec < LOW_DENSITY_CHARS_PER_SEC
 }
 
+struct RecoveredSpan {
+    lo: f32,
+    hi: f32,
+    text: String,
+    words: Option<Vec<TaskAlignToken>>,
+}
+
+fn native_words_for_span(
+    text: &str,
+    report: &Transcript,
+    chunk_start: f32,
+) -> Option<Vec<TaskAlignToken>> {
+    let native = report.words.as_deref()?;
+    if !words_cover_text(text, native.iter().map(|token| token.text.as_str())) {
+        return None;
+    }
+    Some(
+        native
+            .iter()
+            .map(|token| {
+                let placed = timeline::place_aligned(
+                    &token.text,
+                    f64::from(chunk_start),
+                    token.start_sec,
+                    token.end_sec,
+                );
+                TaskAlignToken {
+                    t: placed.word,
+                    s: placed.start,
+                    e: placed.end,
+                }
+            })
+            .collect(),
+    )
+}
+
 fn recover_low_density_by_splitting<F>(
     decode: &F,
     start: f32,
     end: f32,
     speech_segments: &[(f64, f64)],
     depth: u32,
-) -> Option<Vec<(f32, f32, String)>>
+) -> Option<Vec<RecoveredSpan>>
 where
     F: Fn(f32, f32) -> Result<Transcript, AsrError>,
 {
@@ -544,7 +580,7 @@ where
                 recover_low_density_by_splitting(decode, lo, hi, speech_segments, depth - 1)
         {
             let orig_chars = alnum_char_count(&clean_asr_text(&report.text));
-            let sub_chars: usize = sub_parts.iter().map(|(_, _, t)| alnum_char_count(t)).sum();
+            let sub_chars: usize = sub_parts.iter().map(|p| alnum_char_count(&p.text)).sum();
             if sub_chars > orig_chars + 4 {
                 out.extend(sub_parts);
                 continue;
@@ -552,7 +588,13 @@ where
         }
         let text = clean_asr_text(&report.text);
         if !text.is_empty() {
-            out.push((lo, hi, text));
+            let words = native_words_for_span(&text, &report, lo);
+            out.push(RecoveredSpan {
+                lo,
+                hi,
+                text,
+                words,
+            });
         }
     }
     Some(out)
@@ -2020,7 +2062,7 @@ impl<'a> Pipeline<'a> {
             );
             let _ = std::fs::remove_file(&chunk_tmp);
             if let Some(parts) = recovered {
-                let split_chars: usize = parts.iter().map(|(_, _, p)| alnum_char_count(p)).sum();
+                let split_chars: usize = parts.iter().map(|p| alnum_char_count(&p.text)).sum();
                 if split_chars > orig_chars + 4 {
                     trace_log(format!(
                         "asr#{} low-density blackout ({vad_sec:.1}s vad, {orig_chars} chars) -> split recovered {split_chars} chars in {} piece(s)",
@@ -2029,12 +2071,12 @@ impl<'a> Pipeline<'a> {
                     ));
                     let segments: Vec<ChunkSegment> = parts
                         .into_iter()
-                        .map(|(lo, hi, piece)| ChunkSegment {
-                            start: lo as f64,
-                            end: hi as f64,
-                            text: piece,
+                        .map(|part| ChunkSegment {
+                            start: f64::from(part.lo),
+                            end: f64::from(part.hi),
+                            text: part.text,
                             lang: segment_lang(force_lang, &report),
-                            words: None,
+                            words: part.words,
                         })
                         .collect();
                     work.commit_bytes(
