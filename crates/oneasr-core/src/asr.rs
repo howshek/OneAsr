@@ -2574,6 +2574,9 @@ impl<'a> Pipeline<'a> {
                 body,
             )?);
         }
+        if let Some(split_log) = crate::sentence_boundary::take_last_split_log() {
+            let _ = write_export_file(&target_dir, &fallback_dir, &stem, "splits.log", &split_log);
+        }
         if let Some(body) = vtt_body.as_deref() {
             let path = write_export_file(&target_dir, &fallback_dir, &stem, "vtt", body)?;
             if primary.is_none() {

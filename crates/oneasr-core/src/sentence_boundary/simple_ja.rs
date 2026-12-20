@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Mutex;
 
 use rayon::prelude::*;
 
@@ -28,6 +29,12 @@ const MEDIUM_PAUSE_SEC: f64 = 0.45;
 const STARTER_PAUSE_SEC: f64 = 2.0;
 const ORPHAN_GAP_SEC: f64 = 2.5;
 const MIN_FOLD_SIDE_CHARS: usize = 3;
+
+static LAST_SPLIT_LOG: Mutex<Option<String>> = Mutex::new(None);
+
+pub(super) fn take_last_split_log() -> Option<String> {
+    LAST_SPLIT_LOG.lock().ok().and_then(|mut slot| slot.take())
+}
 
 #[derive(Debug, Clone)]
 struct CharTiming {
@@ -1019,20 +1026,6 @@ fn emit_split_log(
     );
     trace_log(&summary);
 
-    let media = Path::new(media_path);
-    let Some(parent) = media.parent() else {
-        return;
-    };
-    if parent.as_os_str().is_empty() || !parent.is_dir() {
-        return;
-    }
-    let stem = media
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("oneasr");
-    let log_path = parent.join(format!("{stem}.splits.log"));
-
     let mut body = String::with_capacity(segments.len() * 96 + drift.logs.len() * 80);
     let _ = writeln!(body, "# {summary}");
     for line in &drift.logs {
@@ -1064,7 +1057,23 @@ fn emit_split_log(
             format_ts(r_start),
         );
     }
-    let _ = std::fs::write(log_path, body);
+
+    let media = Path::new(media_path);
+    if let Some(parent) = media.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        let stem = media
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("oneasr");
+        let _ = std::fs::write(parent.join(format!("{stem}.splits.log")), &body);
+    }
+
+    if let Ok(mut slot) = LAST_SPLIT_LOG.lock() {
+        *slot = Some(body);
+    }
 }
 
 fn format_ts(sec: f64) -> String {
