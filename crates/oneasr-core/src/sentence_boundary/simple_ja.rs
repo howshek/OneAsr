@@ -794,6 +794,56 @@ fn is_kimochi_ii_split(chars: &[CharTiming], k: usize) -> bool {
     right_head == "いい"
 }
 
+fn ends_with_ja_sentence_predicate(chars: &[CharTiming], left_floor: usize, cut: usize) -> bool {
+    let left_tail: String = chars[left_floor..cut]
+        .iter()
+        .rev()
+        .filter(|c| !c.ch.is_whitespace())
+        .take(5)
+        .map(|c| c.ch)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if left_tail.chars().count() < 3 {
+        return false;
+    }
+    const PRED_SUFFIXES: &[&str] = &[
+        "ました",
+        "ません",
+        "でした",
+        "ます",
+        "です",
+        "ですね",
+        "ですよ",
+        "ですか",
+        "ますね",
+        "ますよ",
+        "ますか",
+        "ちゃった",
+        "じゃった",
+        "ちゃう",
+        "でしょう",
+        "でしょ",
+        "ください",
+        "なさい",
+        "ないよ",
+        "ないね",
+        "ないの",
+        "だよ",
+        "だね",
+        "よね",
+        "のよ",
+        "わよ",
+        "わね",
+        "たよ",
+        "たね",
+        "たの",
+        "かな",
+    ];
+    PRED_SUFFIXES.iter().any(|suf| left_tail.ends_with(suf))
+}
+
 fn is_safe_pause_boundary(
     chars: &[CharTiming],
     global_offset: usize,
@@ -818,7 +868,8 @@ fn is_safe_pause_boundary(
     }
     let is_comma_or_ws = matches!(left_ch, '、' | ',' | '，') || left_ch.is_whitespace();
     let is_budoux = budoux_cuts.contains(&(global_offset + cut));
-    if !is_budoux && !is_comma_or_ws {
+    let is_predicate = ends_with_ja_sentence_predicate(chars, left_floor, cut);
+    if !is_budoux && !is_comma_or_ws && !is_predicate {
         return false;
     }
     if is_bound_tail_after_cut(chars, cut) || is_kimochi_ii_split(chars, k) {
